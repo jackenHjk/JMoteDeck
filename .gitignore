@@ -1,0 +1,20 @@
+.build/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+apps/windows/motedeck/build/cython-stage/
+apps/windows/motedeck/build/cython-work/
+apps/windows/motedeck/build/*.log
+apps/windows/rc003/build/cython-stage/
+apps/windows/rc003/build/cython-work/
+apps/windows/rc003/build/*.log
+dist-archive/
+
+# Local project-control records are not part of the public source release.
+docs/*
+!docs/screenshots/
+!docs/screenshots/settings-connection.png
+!docs/screenshots/settings-buttons.png
+AGENTS.md
