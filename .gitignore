@@ -10,6 +10,8 @@ apps/windows/motedeck/build/*.log
 apps/windows/rc003/build/cython-stage/
 apps/windows/rc003/build/cython-work/
 apps/windows/rc003/build/*.log
+# Local build alias: upstream-named junction to rc003 for compatibility
+apps/windows/motedeck/
 dist-archive/
 
 # Local project-control records are not part of the public source release.
