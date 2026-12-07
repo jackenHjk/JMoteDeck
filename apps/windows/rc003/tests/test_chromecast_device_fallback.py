@@ -27,13 +27,14 @@ AEP_GUID = uuid.UUID("22222222-2222-2222-2222-222222222222")
 WRONG_GUID = uuid.UUID("33333333-3333-3333-3333-333333333333")
 
 
-def fake_winrt_modules(infos):
+def fake_winrt_modules(infos, adapter=None):
     bluetooth = types.ModuleType("winrt.windows.devices.bluetooth")
 
     class BluetoothAdapter:
         @staticmethod
         async def get_default_async():
-            return types.SimpleNamespace(device_id="radio-1")
+            return adapter if adapter is not None else types.SimpleNamespace(
+                device_id="radio-1")
 
     class BluetoothLEDevice:
         @staticmethod
@@ -95,9 +96,11 @@ class DeviceBoundKeyTests(unittest.TestCase):
 
 
 class DeviceOpenTests(unittest.TestCase):
-    def _open(self, infos, *, expect_ok):
+    def _open(self, infos, *, expect_ok, adapter=..., reason="source_unconfirmed"):
         device = chromecast_device_windows.SelectedDevice(KEY)
-        modules = fake_winrt_modules(infos)
+        modules = fake_winrt_modules(
+            infos, adapter=None if adapter is None else types.SimpleNamespace(
+                device_id="radio-1"))
         with mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(
                     device, "_resolve_input", mock.AsyncMock(return_value=0x29)):
@@ -106,7 +109,8 @@ class DeviceOpenTests(unittest.TestCase):
             else:
                 with self.assertRaises(PipeError) as caught:
                     asyncio.run(device.open())
-                self.assertEqual(str(caught.exception), "source_unconfirmed")
+                self.assertEqual(str(caught.exception), reason)
+        return device
 
     def test_pnp_container_id_matches_even_when_aep_diverges(self):
         # The 2026-11-19 field shape: saved key is the PnP container.
@@ -127,27 +131,48 @@ class DeviceOpenTests(unittest.TestCase):
         info = make_info(pnp=WRONG_GUID, aep=AEP_GUID)
         with mock.patch.object(
             remote_selection, "container_key", return_value=OTHER):
-            self._open([info], expect_ok=False)
+            self._open([info], expect_ok=False, reason="device_not_found")
 
     def test_same_name_different_device_never_falls_back(self):
         # Two same-model remotes; only the *other* one is visible via WinRT.
         info = make_info(pnp=WRONG_GUID, aep=AEP_GUID, device_id="other")
         with mock.patch.object(
             remote_selection, "container_key", return_value=OTHER):
-            self._open([info], expect_ok=False)
+            self._open([info], expect_ok=False, reason="device_not_found")
 
     def test_two_devices_both_matching_fails_closed_as_ambiguous(self):
         first = make_info(pnp=PNP_GUID, device_id="one")
         second = make_info(pnp=AEP_GUID, device_id="two")
         with mock.patch.object(
             remote_selection, "container_key", return_value=KEY):
-            self._open([first, second], expect_ok=False)
+            self._open([first, second], expect_ok=False, reason="device_ambiguous")
 
     def test_wrong_name_fails_closed_even_with_matching_id(self):
         info = make_info(aep=AEP_GUID, name="Other Remote")
         with mock.patch.object(
             remote_selection, "container_key", return_value=KEY):
             self._open([info], expect_ok=False)
+
+    def test_win10_null_default_adapter_does_not_kill_the_receiver(self):
+        # 现场 Win10 19045：get_default_async() 返回 None，但设备已在系统
+        # 已连接列表里。此前这里抛 radio_ambiguous，服务被反复重启仍不可用。
+        info = make_info(aep=AEP_GUID)
+        with mock.patch.object(
+            remote_selection, "container_key", return_value=KEY):
+            device = self._open([info], expect_ok=True, adapter=None)
+        self.assertTrue(remote_selection.valid_key(device.radio))
+
+    def test_null_adapter_radio_token_is_stable_and_device_bound(self):
+        info = make_info(aep=AEP_GUID)
+        with mock.patch.object(
+            remote_selection, "container_key", return_value=KEY):
+            first = self._open([info], expect_ok=True, adapter=None).radio
+            second = self._open([info], expect_ok=True, adapter=None).radio
+        self.assertEqual(first, second)
+        with mock.patch.object(
+            remote_selection, "container_key", return_value=KEY):
+            other = self._open([info], expect_ok=True, adapter=None).radio
+        self.assertEqual(first, other)  # same selected entity -> same token
 
 
 if __name__ == "__main__":

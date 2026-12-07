@@ -65,6 +65,9 @@ import time
 import uuid
 from typing import List, Optional, Tuple
 from . import __version__
+from . import input_focus_windows
+from . import mouse_macro
+from . import switch_to_application_windows
 from . import (
     atomic_files,
     audio_output,
@@ -74,6 +77,7 @@ from . import (
     voice_shortcut_session,
     action_executor,
     app_profiles,
+    ble_connection_monitor,
     ble_transport_winrt,
     bridge_launcher,
     bridge_runtime_status,
@@ -151,6 +155,22 @@ from .app_constants import (
     _VOICE_TAP_MAX_SECONDS,
     _runtime_voice_hotkey_text,
 )
+
+# 弱信号下的按键保护：连续两次相同导航动作间隔小于该值视为链路抖动误触发。
+# 只影响键盘导航类动作，不拦截 voice / 组合手势等语义动作。
+_WEAK_SIGNAL_THRESHOLD = 35
+_WEAK_SIGNAL_MIN_INTERVAL_SECONDS = 0.7
+_WEAK_SIGNAL_CACHE_SECONDS = 2.0
+_WEAK_SIGNAL_NAVIGATION_KINDS = frozenset({
+    key_mapping.ActionKind.KEY_COMBO,
+    key_mapping.ActionKind.ARROW_UP,
+    key_mapping.ActionKind.ARROW_DOWN,
+    key_mapping.ActionKind.ARROW_LEFT,
+    key_mapping.ActionKind.ARROW_RIGHT,
+    key_mapping.ActionKind.ESCAPE,
+    key_mapping.ActionKind.RETURN,
+    key_mapping.ActionKind.DELETE_BACKWARD,
+})
 
 
 from .app_runtime_status import RuntimeStatusMixin
@@ -482,6 +502,9 @@ class RC003App(
         self._voice_raw_input_trigger_pending = False
         self._ble_session: Optional[ble_transport_winrt.RC003BleSession] = None
         self._hid_listener: Optional[raw_input_windows.RawInputButtonListener] = None
+        # 只跟踪物理键盘、不解析遥控器按键的监听器：设备路径缺失（驱动拦截模式）
+        # 时语音组合键仍需要它来判断按键是否真的按着。
+        self._raw_tracking_listener: Optional[raw_input_windows.RawInputButtonListener] = None
         self._raw_input_lifecycle_lock = threading.RLock()
         self._raw_input_operation_lock = threading.RLock()
         self._raw_input_generation = 0
@@ -569,6 +592,14 @@ class RC003App(
         self._accept_input_events = True
         self._accept_ble_events = False
         self._ble_callback_generation = 0
+        self._weak_signal_cached_at = 0.0
+        self._weak_signal_cached = False
+        self._weak_signal_last_action: dict[tuple[str, ...], float] = {}
+        # 物理按下沿去抖：弱信号会把一次按键拆成多轮 down/up，必须在手势
+        # 分发之前合并，否则每一轮都会触发一次翻页。
+        self._button_press_down_since: dict[str, float] = {}
+        self._button_press_last_at: dict[str, float] = {}
+        self._button_press_ignored_downs: dict[str, int] = {}
 
         self._supervisor = connection_supervisor.ConnectionSupervisor(
             connect=self._connect_once,
@@ -579,7 +610,48 @@ class RC003App(
             loop=self._event_loop,
         )
 
+    def _weak_signal_now(self) -> bool:
+        """Cached read of the selected remote's AEP signal strength."""
+
+        now = time.monotonic()
+        if now - self._weak_signal_cached_at < _WEAK_SIGNAL_CACHE_SECONDS:
+            return self._weak_signal_cached
+        self._weak_signal_cached_at = now
+        self._weak_signal_cached = False
+        try:
+            status = ble_connection_monitor.read_status(
+                self._config_root, max_age_seconds=10.0)
+        except (OSError, ValueError):
+            return False
+        row = ((status or {}).get("devices") or {}).get(
+            self._selected_remote_key) or {}
+        signal = ble_connection_monitor.signal_percent(row.get("signal"))
+        self._weak_signal_cached = (
+            signal is not None and signal < _WEAK_SIGNAL_THRESHOLD)
+        return self._weak_signal_cached
+
+    def _weak_signal_action_throttled(
+        self, action: key_mapping.ButtonAction
+    ) -> bool:
+        if action.kind not in _WEAK_SIGNAL_NAVIGATION_KINDS:
+            return False
+        if not self._weak_signal_now():
+            return False
+        signature = (action.kind.value,) + tuple(
+            sorted(str(token) for token in action.keys)
+        )
+        now = time.monotonic()
+        previous = self._weak_signal_last_action.get(signature, 0.0)
+        self._weak_signal_last_action[signature] = now
+        return now - previous < _WEAK_SIGNAL_MIN_INTERVAL_SECONDS
+
     def _apply_button_action_locked(self, action: key_mapping.ButtonAction) -> None:
+        if self._weak_signal_action_throttled(action):
+            self._logger.info(
+                "button action suppressed by weak Bluetooth signal: %s",
+                action.kind.value,
+            )
+            return
         if (
             self._button_key_release_pending is not None
             or self._button_mouse_release_pending is not None
@@ -694,9 +766,36 @@ class RC003App(
                 )
             elif action.kind == key_mapping.ActionKind.QUICKER_URI:
                 action_executor.open_quicker_uri(action)
+            elif action.kind == key_mapping.ActionKind.FOCUS_INPUT:
+                # 扫描 UIA / 点击录制位置可能耗时，交给后台线程；只有
+                # 「应用快捷键」模式直接在按键回调里发键。
+                if action.focus_mode == key_mapping.FOCUS_MODE_SHORTCUT:
+                    win32_input.send_key_combo_tap(action.focus_keys)
+                else:
+                    input_focus_windows.request_focus_action(
+                        action, on_failure=self._show_focus_input_hint
+                    )
+            elif action.kind == key_mapping.ActionKind.COMPOSITE:
+                self._start_composite_action(action)
+            elif action.kind == key_mapping.ActionKind.MOUSE_MACRO:
+                self._start_mouse_macro(action)
             elif action.kind == key_mapping.ActionKind.OPENMEXIA_DEVICE:
                 # 网络请求交给后台线程，输入回调里只负责排队。
                 self._openmexia_runner.submit(action.device, action.op)
+            elif action.kind == key_mapping.ActionKind.CLOSE_APPLICATION:
+                if not action_executor.close_configured_application(action):
+                    action_error = "application_unavailable"
+                    self._logger.warning(
+                        "close application action unavailable: mode=%s",
+                        action.close_mode,
+                    )
+            elif action.kind == key_mapping.ActionKind.SWITCH_TO_APPLICATION:
+                if not switch_to_application_windows.switch_to_application(action):
+                    action_error = "application_unavailable"
+                    self._logger.warning(
+                        "switch application action unavailable: target=%s",
+                        action.target,
+                    )
             elif action_executor.is_application_action(action):
                 if not open_configured_application(action):
                     action_error = "application_unavailable"
@@ -741,6 +840,76 @@ class RC003App(
                 error_type=action_error_type,
             )
             self._diagnostic_trace.set_current_action(None)
+
+    def _show_focus_input_hint(self) -> None:
+        """自动识别不到输入框时，提示改用「记录点击位置」。
+
+        Electron 应用默认不建无障碍树，UIA 只扫得到窗口骨架，按键看上去
+        毫无反应；给一个可见提示，用户才知道该换模式而不是以为坏了。
+        """
+
+        theme = config.voice_cycle_toast_theme(self._config)
+        if theme == config.VOICE_CYCLE_TOAST_OFF:
+            return
+        try:
+            self._voice_mode_toast.show(
+                "读不到输入框，请改用「记录点击位置」",
+                theme,
+                config.voice_cycle_toast_offset(self._config),
+            )
+        except BaseException as exc:  # noqa: BLE001 - the hint is best effort
+            self._logger.warning(
+                "focus input hint failed: error_type=%s", type(exc).__name__
+            )
+
+    def _start_mouse_macro(self, action: key_mapping.ButtonAction) -> None:
+        """回放录制的鼠标路径；放到后台线程，避免按键回调被延时卡住。"""
+
+        def _run() -> None:
+            try:
+                mouse_macro.replay_steps(action.mouse_steps)
+            except Exception:
+                self._logger.exception("mouse macro replay failed")
+
+        threading.Thread(
+            target=_run, name="motedeck-mouse-macro", daemon=True
+        ).start()
+
+    def _start_composite_action(self, action: key_mapping.ButtonAction) -> None:
+        """按顺序执行组合动作；放到后台线程里，避免等待启动/聚焦时卡住按键。"""
+
+        steps = tuple(action.steps)
+        if not steps:
+            return
+
+        def _run() -> None:
+            for index, step in enumerate(steps):
+                try:
+                    if step.kind == key_mapping.ActionKind.MOUSE_MACRO:
+                        # 鼠标路径必须在这里同步跑完，否则后续步骤会在
+                        # 录制轨迹还在回放时提前执行。
+                        mouse_macro.replay_steps(step.mouse_steps)
+                    else:
+                        with self._button_action_lock:
+                            self._apply_button_action_locked(step)
+                except Exception:
+                    self._logger.exception(
+                        "composite action step failed: index=%s kind=%s",
+                        index,
+                        step.kind.value,
+                    )
+                if index == len(steps) - 1:
+                    continue
+                # 启动应用后要先让窗口出来，再执行下一步（典型的
+                # 「打开应用 → 聚焦输入框」）；其余动作之间只留很短间隔。
+                if step.kind in key_mapping.APPLICATION_ACTIONS:
+                    time.sleep(1.2)
+                else:
+                    time.sleep(0.12)
+
+        threading.Thread(
+            target=_run, name="motedeck-composite-action", daemon=True
+        ).start()
 
     def _on_control_event(
         self,

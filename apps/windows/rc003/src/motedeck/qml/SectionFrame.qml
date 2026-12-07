@@ -15,6 +15,7 @@ ColumnLayout {
     property int contentSpacing: 0
     property string titleText: ""
     property string titleObjectName: ""
+    property string descriptionText: ""
     default property alias contentData: sectionContent.data
     property alias titleActions: titleActionHolder.data
 
@@ -55,6 +56,20 @@ ColumnLayout {
             // 取宽，细线就能一直画到右边缘；有 .link 时细线正好停在它左边 8px。
             Layout.fillWidth: false
         }
+    }
+
+    Label {
+        Layout.fillWidth: true
+        visible: root.descriptionText.length > 0
+        text: root.descriptionText
+        color: root.tokens.textTertiary
+        font.family: root.tokens.fontFamily
+        font.pixelSize: root.tokens.fontSizeSmall
+        wrapMode: Text.WordWrap
+        lineHeightMode: Text.ProportionalHeight
+        lineHeight: 1.32
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
     }
 
     Rectangle {

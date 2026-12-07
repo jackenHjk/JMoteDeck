@@ -82,7 +82,11 @@ HELPER_PROTOCOL_VERSION = 1
 # from a flat PNG to a generated multi-size .ico.
 # Generation 25 refreshes the digest after the Windows app directory moved
 # from rc003 to motedeck.
-HELPER_GENERATION = 25
+# Generation 26/27 refresh the digest after shared config.py gained the
+# per-remote user recapture path.
+# Generation 28 refreshes the digest after the 0.4.27 application-switch,
+# Bluetooth identity and mouse-path changes altered the helper import closure.
+HELPER_GENERATION = 28
 TASK_CONTRACT_VERSION = 5
 MANIFEST_FILENAME = "helper-manifest.json"
 INJECTION_RESULT_FILENAME = "hid-injection-result.json"

@@ -7,12 +7,19 @@ not need the remote to enter a special pairing mode for this model; it starts
 advertising automatically after the removal, so the whole sequence can be
 automated:
 
-1. find the paired ``DeviceInformation`` by the saved ContainerId digest;
-2. ``DeviceInformationPairing.UnpairAsync()``;
-3. watch BLE advertisements for the Google HID signature (HID service
+1. watch BLE advertisements for the Google HID signature (HID service
    0x1812 + Google company id 0x00E0) or the expected name;
-4. open the advertised address, accept ``CONFIRM_ONLY`` and pair;
-5. verify the device is back in the paired list.
+2. ONLY after a fresh advertisement confirms the remote is discoverable,
+   find the paired ``DeviceInformation`` by the saved ContainerId digest and
+   ``DeviceInformationPairing.UnpairAsync()`` it;
+3. open the advertised address, accept ``CONFIRM_ONLY`` and pair;
+4. verify the device is back in the paired list.
+
+When no advertisement is seen the stale bond is deliberately left untouched:
+a remote that is asleep, out of range or connected to another host must never
+lose its Windows pairing just because a repair was attempted. This ordering
+was changed on 2026-11-19 after the old "unpair first, scan second" flow
+repeatedly removed the pairing and then reported ``scan_timeout``.
 
 WinRT enumeration/pairing has crashed natively on real machines before, so
 the work runs in a disposable child process (same isolation as the device
@@ -53,15 +60,28 @@ _MAX_RESULT_BYTES = 16 * 1024
 _VALID_STAGES = frozenset({
     "not_paired", "unpair_failed", "scan_timeout", "pin_required",
     "pair_failed", "verify_failed", "paired", "unavailable", "error",
-    "unverified", "key_changed",
+    "unverified", "key_changed", "no_advertisement",
 })
 # Stages reachable ONLY after Windows confirmed the stale bond was removed.
 # The controller uses this to restart the bridge and guide the user through
 # re-adding the device even when the automatic re-pair did not complete.
+# ``no_advertisement`` is deliberately absent: scan happens BEFORE unpair now,
+# so that stage means the old pairing is still in place and untouched.
 STAGES_AFTER_UNPAIR = frozenset({
     "scan_timeout", "pin_required", "pair_failed", "verify_failed",
     "unverified", "key_changed",
 })
+# Benign outcomes: the Windows pairing was not damaged and must not be counted
+# as a repair failure (which would back off automatic retries to 60 minutes)
+# nor trigger the "re-add the device" guidance. ``no_advertisement`` means the
+# scan found no discoverable remote so nothing was unpaired; ``unverified``
+# means re-pair was attempted but enumeration could not confirm it.
+BENIGN_STAGES = frozenset({"no_advertisement", "unverified"})
+# Outcomes where Windows pairing was NOT changed. A manual click that ends
+# here must not start the 15-minute repair cooldown: nothing was removed, so
+# the automatic policy still has to be free to act as soon as the remote
+# becomes discoverable again.
+NO_PAIRING_CHANGE_STAGES = frozenset({"no_advertisement", "unpair_failed"})
 
 
 def _result(*, ok: bool, stage: str, detail: str = "", new_key: str = "") -> dict:
@@ -128,8 +148,14 @@ async def _find_paired_by_name(name: str):
 
 
 async def _unpair(info) -> int:
+    # A damaged Win10 pairing can expose a DeviceInformation whose pairing
+    # object is null. Windows already considers that bond gone; treating it
+    # as an error used to abort every repair before the fresh pair could run.
+    pairing = getattr(info, "pairing", None)
+    if pairing is None:
+        return 1  # ALREADY_UNPAIRED
     result = await asyncio.wait_for(
-        info.pairing.unpair_async(), UNPAIR_TIMEOUT_SECONDS)
+        pairing.unpair_async(), UNPAIR_TIMEOUT_SECONDS)
     return int(result.status)
 
 
@@ -250,29 +276,37 @@ async def _pair(address: int) -> tuple[int, bool]:
 
 async def _repair(key: str, name: str, *, scan_timeout: float) -> dict:
     try:
+        # 先扫描确认遥控器真的在广播、可被重新发现，再动 Windows 配对。
+        # 旧实现先 unpair 再 scan，扫不到时旧配对已被删除，用户被留在
+        # "配对已移除但又加不回来"的死胡同（2026-11-19 现场问题）。
+        # 扫不到就原样保留旧配对，遥控器唤醒后仍有机会自动连回。
+        address = await _scan_for_address(name, scan_timeout)
+        if address is None:
+            return _result(
+                ok=False, stage="no_advertisement",
+                detail="未发现遥控器广播，Windows 配对保持不变；请靠近电脑，按住「主页 + 返回」约 3 秒直到指示灯闪烁后重试。",
+            )
+
+        # A missing stale entry is NOT a failure. A damaged pairing is often
+        # invisible to enumeration; re-pairing from a fresh advertisement is
+        # exactly what brings the remote back. The old code returned
+        # "not_paired" here and could never repair the real-world failure.
         info = await _find_paired(key)
         if info is None:
             info = await _find_paired_by_name(name)
         if info is not None:
             try:
                 status = await _unpair(info)
-            except Exception:
+            except Exception as exc:
+                # Only a fixed exception type name crosses the process
+                # boundary. The numeric WinRT status below is the detail the
+                # 2026-11-20 field log was missing.
                 return _result(ok=False, stage="unpair_failed",
-                               detail="移除 Windows 配对失败。")
+                               detail=f"移除 Windows 配对失败（{type(exc).__name__}）。")
             # 0 = UNPAIRED, 1 = ALREADY_UNPAIRED; both mean the stale bond is gone.
             if status not in (0, 1):
                 return _result(ok=False, stage="unpair_failed",
-                               detail="Windows 没有确认移除配对。")
-        # A missing stale entry is NOT a failure. A damaged pairing is often
-        # invisible to enumeration; re-pairing from a fresh advertisement is
-        # exactly what brings the remote back. The old code returned
-        # "not_paired" here and could never repair the real-world failure.
-        address = await _scan_for_address(name, scan_timeout)
-        if address is None:
-            return _result(
-                ok=False, stage="scan_timeout",
-                detail="旧配对已移除，但没有发现遥控器广播；请靠近电脑，按住「主页 + 返回」约 3 秒直到指示灯闪烁后重新添加。",
-            )
+                               detail=f"Windows 没有确认移除配对（status={status}）。")
 
         status, pin_required = await _pair(address)
         if pin_required:

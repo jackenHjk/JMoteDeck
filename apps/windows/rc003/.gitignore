@@ -13,3 +13,4 @@ build/build-candidate.log
 build/build-candidate-run.log
 build/package-local-test.log
 @AutomationLog.txt
+.github-token.local

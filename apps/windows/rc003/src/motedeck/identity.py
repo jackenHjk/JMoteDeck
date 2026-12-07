@@ -44,12 +44,19 @@ class RC003Candidate:
     ``handle`` is an opaque, transport-specific reference (e.g. a WinRT
     device-information object) used only to open the connection; this module
     never inspects or persists it.
+
+    ``profile``/``device_keys`` are optional transport facts. They let a
+    caller that already knows the user's saved device resolve Chromecast and
+    adapters whose AEP/PnP ContainerIds diverged, without ever falling back
+    to a name-only guess.
     """
 
     name: str
     hardware_match: bool
     handle: Any = None
     device_key: str = ""
+    profile: str = ""
+    device_keys: frozenset[str] = frozenset()
 
 
 def normalize_name(name: str) -> str:
@@ -66,6 +73,36 @@ def matches_rc001_name(name: str) -> bool:
 
 def matches_chromecast_name(name: str) -> bool:
     return normalize_name(name) in device_profile.CHROMECAST_BLUETOOTH_NAMES
+
+
+# Local string mirror of remote_selection's profile constants. identity.py is
+# deliberately free of that module's Windows/config dependencies.
+RC003_PROFILE = "xiaomi-rc003"
+RC001_PROFILE = "xiaomi-rc001"
+CHROMECAST_PROFILE = "chromecast-remote"
+SUPPORTED_PROFILES = frozenset({RC003_PROFILE, RC001_PROFILE, CHROMECAST_PROFILE})
+
+
+def profile_for_name(name: str) -> str:
+    """Exact-name profile lookup; ambiguous shared names stay unconfirmed."""
+    normalized = normalize_name(name)
+    if not normalized:
+        return ""
+    if normalized in device_profile.CHROMECAST_BLUETOOTH_NAMES:
+        return CHROMECAST_PROFILE
+    in_rc003 = normalized in device_profile.BLUETOOTH_NAMES
+    in_rc001 = normalized in device_profile.RC001_BLUETOOTH_NAMES
+    if in_rc003 and not in_rc001:
+        return RC003_PROFILE
+    if in_rc001 and not in_rc003:
+        return RC001_PROFILE
+    return ""
+
+
+def candidate_profile(candidate: RC003Candidate) -> str:
+    if candidate.profile in SUPPORTED_PROFILES:
+        return candidate.profile
+    return profile_for_name(candidate.name)
 
 
 def qualifying_candidates(
@@ -94,6 +131,33 @@ def select_single_candidate(candidates: Sequence[RC003Candidate]) -> RC003Candid
 
     if not qualifying:
         raise NoCandidateFoundError("no paired RC003 candidate was discovered")
+    if len(qualifying) > 1:
+        raise AmbiguousCandidateError(len(qualifying))
+    return qualifying[0]
+
+
+def select_supported_candidate(
+    candidates: Sequence[RC003Candidate],
+) -> RC003Candidate:
+    """Return the sole candidate with any supported remote profile.
+
+    The legacy ``select_single_candidate`` deliberately stays RC003-only for
+    the old ATVV diagnostic contract. This helper is for checks that must
+    recognise every profile MoteDeck can actually pair with, including the
+    Chromecast voice remote. Only exact advertised names are considered: a
+    shared name such as "MI RC" proves a supported Xiaomi remote is present,
+    but does not by itself decide between RC001 and RC003.
+    """
+    qualifying = [
+        candidate for candidate in candidates
+        if candidate.hardware_match
+        or candidate.profile in SUPPORTED_PROFILES
+        or matches_rc003_name(candidate.name)
+        or matches_rc001_name(candidate.name)
+        or matches_chromecast_name(candidate.name)
+    ]
+    if not qualifying:
+        raise NoCandidateFoundError("no paired supported remote candidate")
     if len(qualifying) > 1:
         raise AmbiguousCandidateError(len(qualifying))
     return qualifying[0]

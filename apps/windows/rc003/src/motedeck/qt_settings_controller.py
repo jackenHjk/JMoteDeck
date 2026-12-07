@@ -6,6 +6,8 @@ from there, so importing qt_settings_app never requires PySide6."""
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from . import __version__
 from . import app_icons
 from . import app_profiles
@@ -16,10 +18,10 @@ from . import bridge_launcher
 from . import bridge_runtime_status
 from . import config
 from . import dev_session
+from . import input_focus_windows
 from . import device_catalog
 from . import element_navigation_control_windows
 from . import frida_compat
-from . import hid_elevation_windows
 from . import hotkey
 from . import hotkey_capture_windows
 from . import key_detection_bridge
@@ -28,6 +30,7 @@ from . import local_asr
 from . import local_microphone_windows
 from . import log_export
 from . import logging_setup
+from . import mouse_macro
 from . import openmexia_client
 from . import product_identity
 from . import quick_setup_windows
@@ -36,6 +39,7 @@ from . import remote_layout
 from . import remote_selection
 from . import resources
 from . import running_apps_windows
+from . import switch_to_application_windows
 from . import settings_ui
 from . import shell_targets
 from . import single_instance
@@ -103,6 +107,20 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 
 # 托盘徽章图标字体：Win11 用 Fluent Icons，Win10 回退 MDL2 Assets。
 _VOICE_BADGE_FONT_FAMILIES = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
+# 用户现场判据：右下角电量组件不显示 = 遥控器实际不可用，即使 Windows
+# 蓝牙显示「已连接」。GATT 电量遥测在连接建立后数秒内就会发布，留 45 秒
+# 启动/重启宽限期，避免把正常的初始化窗口误判成损坏。
+BATTERY_MISSING_GRACE_SECONDS = 45.0
+# Windows 说「已连接」却没有 GATT 电量 = 典型假连接，3 秒内必须自动修复。
+FAKE_CONNECTION_GRACE_SECONDS = 3.0
+# 服务停止时由设置窗口接手被动监听 Windows 链路（只读 AEP 属性，不连 GATT），
+# 这样遥控器再次靠近才能自动拉起服务，不必等用户点「启动服务」。
+_IDLE_REMOTE_POLL_SECONDS = 2.0
+_AUTO_START_COOLDOWN_SECONDS = 20.0
+# 常驻广播监听：广播本身是「新的一次到场」的硬证据，不受 20 秒自动启动
+# 节流/重启预算限制；两段安静期之间的广播才算新事件，连着发几十秒只处理一次。
+_ADVERTISEMENT_ACTION_COOLDOWN_SECONDS = 5.0
+_ADVERTISEMENT_VERIFY_DELAY_MS = 2500
 
 
 def _render_voice_badge_icon(
@@ -173,6 +191,7 @@ class SettingsController(QObject):
     mappingEditTargetChanged = Signal()
     mappingAppProfilesChanged = Signal()
     runningApplicationsChanged = Signal()
+    switchApplicationsChanged = Signal()
     hotkeyTextChanged = Signal()
     holdVoiceHotkeyTextChanged = Signal()
     voiceSlotHotkeysChanged = Signal()
@@ -197,6 +216,7 @@ class SettingsController(QObject):
     bridgeConnectionStateChanged = Signal()
     bridgeInputStateChanged = Signal()
     remoteBatteryChanged = Signal()
+    remoteSignalChanged = Signal()
     voiceRuntimeStatusChanged = Signal()
     voiceMicBlockedChanged = Signal()
     bridgeLaunchPhaseChanged = Signal()
@@ -249,6 +269,7 @@ class SettingsController(QObject):
     applicationUpdateChanged = Signal()
     applicationUpdateDialogRequested = Signal()
     applicationUpdateNotificationRequested = Signal(str)
+    remoteConnectedNotificationRequested = Signal(str)
     logExportBusyChanged = Signal()
     _logExportReady = Signal(object)
     _hotkeyCaptureResult = Signal(object)
@@ -260,6 +281,7 @@ class SettingsController(QObject):
     _bridgeRestartStopReady = Signal(object)
     _bridgeStopReady = Signal(object)
     _applicationUpdateCheckReady = Signal(object)
+    _applicationUpdateImageReady = Signal(object)
     _applicationUpdateDownloadReady = Signal(object)
     _applicationUpdateProgressReady = Signal(object)
     _vokiePluginDownloadReady = Signal(str)
@@ -289,6 +311,7 @@ class SettingsController(QObject):
         *,
         start_hidden: bool = False,
         start_bridge: bool = False,
+        enable_advertisement_watcher: bool = False,
         background_task_runner: Optional[
             Callable[[Callable[[], None], str], None]
         ] = None,
@@ -307,6 +330,9 @@ class SettingsController(QObject):
         self._applicationUpdateCheckReady.connect(
             self._on_application_update_check_ready
         )
+        self._applicationUpdateImageReady.connect(
+            self._on_application_update_image_ready
+        )
         self._applicationUpdateDownloadReady.connect(
             self._on_application_update_download_ready
         )
@@ -324,9 +350,6 @@ class SettingsController(QObject):
         application_update.cleanup_obsolete_update_downloads(
             self._config_root / "updates",
             __version__,
-        )
-        self._hid_helper_installed_distribution = (
-            hid_elevation_windows.is_installed_distribution()
         )
         self._config, self._bindings, self._configuration_issues = (
             config.load_window_settings(self._config_root)
@@ -388,6 +411,20 @@ class SettingsController(QObject):
         # Live link state published by the bridge's passive monitor.
         self._remote_connection_states = {}
         self._remote_connection_states_signature = None
+        # While the bridge is stopped its passive monitor disappears with it.
+        # The settings window keeps an equivalent read-only observer so a
+        # returning remote can auto-start the service without a manual click.
+        self._idle_remote_monitor = None
+        self._bridge_stopped_by_user = False
+        self._auto_start_last_at = 0.0
+        # 常驻 BLE 广播监听：Windows 的「已连接」太慢，广播才是遥控器到场的
+        # 第一手证据。子进程 + 状态文件，主进程只做生命周期和事件去抖。
+        # 只有真实应用入口打开它；单元测试直接构造控制器时绝不拉起子进程。
+        self._advertisement_watcher_enabled = bool(enable_advertisement_watcher)
+        self._advertisement_watcher = None
+        self._last_advertisement_seq = 0
+        self._last_advertisement_observed_at = 0.0
+        self._last_advertisement_reaction_at = 0.0
         # Bluetooth service tile state. ``needed`` is sticky: it is set only
         # when the flap policy fires and cleared only by a successful repair,
         # so a normal disconnect (remote out of range / powered off) never
@@ -404,6 +441,15 @@ class SettingsController(QObject):
         self._launch_bridge_on_app_start = bool(
             self._config.get("launch_bridge_on_app_start", False)
         ) and not dev_session.is_isolated()
+        # The service has a desired state independent of physical remote
+        # events: startup setting/cross-process start/manual start arm it,
+        # only an explicit user stop disarms it. A crash, a one-off launch
+        # failure or hours without an advertisement must not strand the UI in
+        # "待启动服务" until somebody clicks the button.
+        self._bridge_desired_running = bool(
+            self._launch_bridge_on_app_start or self._start_bridge_requested
+        )
+        self._auto_restore_last_at = 0.0
         self._diagnostic_trace_enabled = bool(
             self._config.get("diagnostic_trace_enabled", False)
         )
@@ -490,6 +536,14 @@ class SettingsController(QObject):
             if self._bridge_running and runtime_status is None
             else None
         )
+        self._battery_missing_since: Optional[float] = None
+        # 托盘「已连接」气泡：一次连接只弹一次；断开后重新武装。
+        self._connected_bubble_armed: bool = True
+        # 全自动闭环：修复后继续监视遥控器是否真的重新连上（以右下角电量
+        # 组件为准），期间自动重启服务，无需再次点击任何按钮。
+        self._repair_followup_until: float = 0.0
+        self._repair_followup_last_restart: float = 0.0
+        self._repair_followup_logged: bool = False
         self._raw_input_state = (
             runtime_status.raw_input_state
             if runtime_status is not None
@@ -510,6 +564,10 @@ class SettingsController(QObject):
             if runtime_status is not None
             else None
         )
+        self._remote_signal_strength: Optional[int] = None
+        self._remote_connected_at: Optional[float] = None
+        self._handled_connected_at: Optional[float] = None
+        self._aep_disconnected: bool = False
         self._voice_runtime_state = (
             runtime_status.voice_runtime_state
             if runtime_status is not None
@@ -583,6 +641,7 @@ class SettingsController(QObject):
         self._application_update_state = "idle"
         self._application_update_message = ""
         self._application_update_release_notes = ""
+        self._application_update_release_image = ""
         self._application_update_release_url = application_update.RELEASES_PAGE_URL
         self._application_update_release = None
         self._application_update_available = False
@@ -595,6 +654,7 @@ class SettingsController(QObject):
         self._application_update_package_size = 0
         self._application_update_download_received = 0
         self._application_update_download_path = ""
+        self._application_update_installer_started = False
         self._settings_dirty = bool(self._removed_voice_bindings) and not self.configurationReadOnly
         self._mapping_dirty = bool(self._removed_voice_bindings) and not self.configurationReadOnly
         self._settings_revision = 0
@@ -603,6 +663,7 @@ class SettingsController(QObject):
         self._mapping_edit_target = ""
         self._mapping_app_rows: List[dict] = []
         self._running_applications: List[dict] = []
+        self._switch_applications: List[dict] = []
         self._app_executable_cache: Dict[str, str] = {}
         self._app_icon_cache: Dict[str, str] = {}
         self._mapping_auto_save_scheduled = False
@@ -1202,7 +1263,10 @@ class SettingsController(QObject):
 
     @Property(str, notify=remoteSelectionChanged)
     def currentRemoteModelName(self) -> str:
-        return device_catalog.profile_for(self._selected_device_id()).display_name
+        # Show the specific paired remote (model + unique key prefix) so
+        # multiple identical remotes can be told apart at a glance.
+        return self.activeRemoteLabel or device_catalog.profile_for(
+            self._selected_device_id()).display_name
 
     @Property(int, notify=remoteSelectionChanged)
     def remoteRecordingLimitIndex(self) -> int:
@@ -1284,6 +1348,233 @@ class SettingsController(QObject):
                 canUse=ready, isActive=key == active))
         return choices
 
+    @Property("QVariantList", notify=remoteSelectionChanged)
+    def remoteUserProfiles(self) -> list:
+        """One user slot per paired remote, each with its own saved settings."""
+
+        from . import remote_selection
+        selection = self._remote_selection()
+        names = self._config.get("remote_users") or {}
+        if not isinstance(names, dict):
+            names = {}
+        rows = []
+        for row in self.remoteDeviceChoices:
+            key = row["key"]
+            rows.append(dict(
+                key=key,
+                label=row["label"],
+                name=str(names.get(key, "")),
+                isActive=bool(row["isActive"]),
+                canUse=bool(row["canUse"]),
+                profile=row["profile"],
+            ))
+        return rows
+
+    @Property(str, notify=remoteSelectionChanged)
+    def activeRemoteUserName(self) -> str:
+        """当前遥控对应的用户方案名；未命名时返回空串由 UI 显示「默认」."""
+
+        key = self.activeRemoteKey
+        if not key:
+            return ""
+        names = self._config.get("remote_users") or {}
+        if not isinstance(names, dict):
+            return ""
+        return str(names.get(key, "")).strip()
+
+    @Slot(str, str)
+    def setRemoteUserName(self, key: str, name: str) -> None:
+        from . import remote_selection
+        if not remote_selection.valid_key(key):
+            return
+        names = dict(self._config.get("remote_users") or {})
+        names[key] = str(name).strip()[:32]
+        updated = dict(self._config)
+        updated["remote_users"] = names
+        try:
+            self._config = config.save_config_and_load(
+                config.config_path(self._config_root), updated)
+        except (OSError, ValueError):
+            self._remote_feedback("用户名称保存失败。")
+            return
+        self.remoteSelectionChanged.emit()
+
+    @Slot(str, result=bool)
+    def recaptureRemoteUserSettings(self, key: str) -> bool:
+        """把当前按键/语音设置的最新快照保存到指定遥控用户的记录。"""
+
+        from . import config, remote_selection
+
+        if not remote_selection.valid_key(key):
+            return False
+        if self.configurationReadOnly:
+            self._remote_feedback("配置只读，无法重新读取。")
+            return False
+        try:
+            saved_config, saved_bindings = config.recapture_entity_settings(
+                config.config_path(self._config_root),
+                config.key_bindings_path(self._config_root),
+                key,
+                self._config,
+                self._bindings,
+            )
+        except (OSError, ValueError, config.ConfigTransactionError) as exc:
+            self._remote_feedback(f"重新读取失败：{exc}")
+            return False
+        self._config = saved_config
+        self._bindings = saved_bindings
+        if key == self.activeRemoteKey:
+            self._load_bindings_into_model()
+        self.remoteSelectionChanged.emit()
+        self._remote_feedback("已把当前按键和语音配置保存到该用户。")
+        return True
+
+    @staticmethod
+    def _user_config_path(text: str) -> Path:
+        url = QUrl(str(text or ""))
+        raw = url.toLocalFile() if url.isLocalFile() else str(text or "")
+        if not raw:
+            raise ValueError("请选择本地 JSON 文件。")
+        return Path(raw)
+
+    def _build_user_configuration(self, key: str) -> dict:
+        from . import remote_settings
+
+        settings_store = self._config.get(remote_settings.STORE)
+        bindings_store = self._bindings.get(remote_settings.STORE)
+        settings_row = {}
+        bindings_row = {}
+        if isinstance(settings_store, dict) and isinstance(settings_store.get("records"), dict):
+            settings_row = settings_store["records"].get(key) or {}
+        if isinstance(bindings_store, dict) and isinstance(bindings_store.get("records"), dict):
+            bindings_row = bindings_store["records"].get(key) or {}
+        names = self._config.get("remote_users") or {}
+        if not isinstance(names, dict):
+            names = {}
+        return app_profiles.build_user_configuration(
+            {
+                "key": key,
+                "name": str(names.get(key, "")),
+                "profile": remote_selection.profile_for_key(self._remote_selection(), key),
+            },
+            settings_row,
+            bindings_row,
+            config.voice_key_configs(self._config),
+        )
+
+    def _apply_user_configuration(self, target_key: str, document: dict) -> None:
+        from . import remote_settings
+
+        target_profile = remote_selection.profile_for_key(
+            self._remote_selection(), target_key)
+        if target_profile != document["user"]["profile"]:
+            raise ValueError("配置来自不同型号的遥控器，不能导入到该用户。")
+        settings_view = {
+            name: value for name, value in self._config.items()
+            if name not in (remote_settings.STORE, remote_settings.OWNER)
+        }
+        bindings_view = {
+            name: value for name, value in self._bindings.items()
+            if name not in (remote_settings.STORE, remote_settings.OWNER)
+        }
+        for field in remote_settings.CONFIG_FIELDS | remote_settings.CONFIG_RETIRED_FIELDS:
+            settings_view.pop(field, None)
+        for field in remote_settings.BINDING_FIELDS:
+            bindings_view.pop(field, None)
+        settings_view.update(deepcopy(document["settings"]))
+        bindings_view.update(deepcopy(document["bindings"]))
+        saved_config, saved_bindings = config.recapture_entity_settings(
+            config.config_path(self._config_root),
+            config.key_bindings_path(self._config_root),
+            target_key,
+            settings_view,
+            bindings_view,
+        )
+        self._config = saved_config
+        self._bindings = saved_bindings
+        if document["voice_keys"] and target_key == self.activeRemoteKey:
+            if not self._persist_voice_config_fields(
+                    {"voice_key_configs": document["voice_keys"]}):
+                raise ValueError("语音键列表未能保存，请重试。")
+        if target_key == self.activeRemoteKey:
+            self._load_bindings_into_model()
+        self.remoteSelectionChanged.emit()
+
+    @Slot(str, str, result="QVariantMap")
+    def exportUserConfiguration(self, key: str, path: str) -> dict:
+        from . import remote_selection
+
+        if not remote_selection.valid_key(key):
+            return {"ok": False, "message": "用户身份无效，无法导出。"}
+        if self.configurationReadOnly:
+            return {"ok": False, "message": "配置只读，无法导出。"}
+        try:
+            document = self._build_user_configuration(key)
+            app_profiles.write_user_configuration(
+                self._user_config_path(path), document, self._config_root)
+        except (OSError, ValueError, TypeError) as exc:
+            return {"ok": False, "message": f"导出失败：{exc}"}
+        return {"ok": True, "id": key,
+                "message": "已导出该用户的按键映射和语音配置。"}
+
+    @Slot(str, str, result="QVariantMap")
+    def probeUserConfiguration(self, target_key: str, path: str) -> dict:
+        key = target_key
+        if not remote_selection.valid_key(key):
+            return {"ok": False, "message": "目标用户身份无效，无法导入。"}
+        names = self._config.get("remote_users") or {}
+        if not isinstance(names, dict):
+            names = {}
+        target = {
+            "key": key,
+            "name": str(names.get(key, "")),
+            "profile": remote_selection.profile_for_key(self._remote_selection(), key),
+        }
+        try:
+            document = app_profiles.read_user_configuration(
+                self._user_config_path(path))
+        except (OSError, ValueError, TypeError) as exc:
+            return {"ok": False, "message": f"读取失败：{exc}", "target": target}
+        source = document["user"]
+        same_user = source["key"] == key
+        return {
+            "ok": True,
+            "message": "配置读取成功。",
+            "source": source,
+            "target": target,
+            "sameUser": same_user,
+            "needsConfirmation": not same_user,
+        }
+
+    @Slot(str, str, bool, result="QVariantMap")
+    def importUserConfiguration(self, target_key: str, path: str,
+                                confirmed: bool = False) -> dict:
+        from . import remote_selection
+
+        if not remote_selection.valid_key(target_key):
+            return {"ok": False, "message": "目标用户身份无效，无法导入。"}
+        try:
+            document = app_profiles.read_user_configuration(
+                self._user_config_path(path))
+        except (OSError, ValueError, TypeError) as exc:
+            return {"ok": False, "message": f"读取失败：{exc}"}
+        source = document["user"]
+        if source["key"] != target_key and not confirmed:
+            return {
+                "ok": False,
+                "needsConfirmation": True,
+                "source": source,
+                "message": "导入其他用户的配置需要二次确认。",
+            }
+        if self.configurationReadOnly:
+            return {"ok": False, "message": "配置只读，无法导入。"}
+        try:
+            self._apply_user_configuration(target_key, document)
+        except (OSError, ValueError, TypeError, config.ConfigTransactionError) as exc:
+            return {"ok": False, "message": f"导入失败：{exc}"}
+        return {"ok": True, "id": target_key,
+                "message": "已把该配置作为此用户的默认按键和语音方案。"}
+
     @Property(bool, notify=remoteSelectionChanged)
     def remoteDevicesRefreshing(self) -> bool:
         return self._remote_scan_busy
@@ -1312,6 +1603,43 @@ class SettingsController(QObject):
     def bluetoothRepairBusy(self) -> bool:
         return self._bluetooth_repair_busy
 
+    @Property(bool, notify=bluetoothStateChanged)
+    def bluetoothManualRepairAvailable(self) -> bool:
+        """Only offer the manual button when automation cannot act.
+
+        A healthy link never shows it. When the policy sees damage but the
+        automatic path is still allowed to run, it stays hidden; it appears
+        only while cooling down / exhausted / otherwise blocked.
+        """
+
+        if not self._bluetooth_repair_needed or self._auto_repair_in_flight:
+            return False
+        key = self.activeRemoteKey
+        if not key:
+            # No active remote means the automatic path cannot act at all.
+            return True
+        from . import pairing_autofix
+        return bool(pairing_autofix.repair_gate(
+            self._autofix_state, key, now=time.time()))
+
+    @Property(bool, notify=remoteSelectionChanged)
+    def autoSwitchRemoteUser(self) -> bool:
+        """Automatically activate the settings of the connected remote."""
+
+        return bool(self._config.get("auto_switch_remote_user", True))
+
+    @autoSwitchRemoteUser.setter
+    def autoSwitchRemoteUser(self, value: bool) -> None:
+        updated = dict(self._config)
+        updated["auto_switch_remote_user"] = bool(value)
+        try:
+            self._config = config.save_config_and_load(
+                config.config_path(self._config_root), updated)
+        except (OSError, ValueError):
+            self._remote_feedback("自动切换用户配置保存失败。")
+            return
+        self.remoteSelectionChanged.emit()
+
     @Property(str, notify=bluetoothStateChanged)
     def bluetoothStateText(self) -> str:
         return self._bluetooth_status
@@ -1336,7 +1664,8 @@ class SettingsController(QObject):
         states = dict((status or {}).get("devices") or {})
         signature = tuple(
             sorted(
-                (key, row.get("connected"), row.get("present"))
+                (key, row.get("connected"), row.get("present"),
+                 row.get("signal"), row.get("connected_at"))
                 for key, row in states.items()
             )
         )
@@ -1344,6 +1673,40 @@ class SettingsController(QObject):
             return
         self._remote_connection_states = states
         self._remote_connection_states_signature = signature
+        from . import ble_connection_monitor
+        row = states.get(self.activeRemoteKey) or {}
+        # Windows 已经断开（或系统只报「已配对」）但桥接状态文件还没翻过来时，
+        # UI 的「已连接 / 连接中」会骗人。以 2 秒一次的 OS 观察为准立即纠正：
+        # 只有当本轮确实观测到这个设备、且没有明确的 connected=True 证据时，
+        # 才按断开处理。这样既不拿 null 冒充已连接，也不会在监视器没在跑
+        # （states 为空 / 文件过期）时把正常连接误判成断开。
+        aep_connected = row.get("connected")
+        aep_disconnected = bool(row) and aep_connected is not True
+        if aep_disconnected != self._aep_disconnected:
+            self._aep_disconnected = aep_disconnected
+            logging_setup.get_logger(self._config_root).info(
+                "remote OS link state: key=%s connected=%s present=%s signal=%s",
+                self.activeRemoteKey[:12] if self.activeRemoteKey else "",
+                aep_connected, row.get("present"), row.get("signal"))
+        if aep_disconnected:
+            if self._bridge_connected:
+                self._set_bridge_connected(False)
+            if self._remote_battery_level is not None:
+                self._remote_battery_level = None
+                self.remoteBatteryChanged.emit()
+                if self._remote_signal_strength is None:
+                    self.remoteSignalChanged.emit()
+        connected_at = row.get("connected_at")
+        self._remote_connected_at = (
+            float(connected_at)
+            if isinstance(connected_at, (int, float))
+            and not isinstance(connected_at, bool)
+            else None
+        )
+        signal = ble_connection_monitor.signal_percent(row.get("signal"))
+        if signal != self._remote_signal_strength:
+            self._remote_signal_strength = signal
+            self.remoteSignalChanged.emit()
         self.remoteSelectionChanged.emit()
 
     @Slot()
@@ -1367,7 +1730,9 @@ class SettingsController(QObject):
         def scan():
             from . import remote_selection
             try:
-                rows = remote_selection.scan_paired(cancel_event=self._background_shutdown_event)
+                rows = remote_selection.scan_paired(
+                    cancel_event=self._background_shutdown_event,
+                    active_key=remote_selection.active_key(self._remote_selection()))
                 payload = (rows, "")
             except Exception:
                 payload = (None, "读取设备失败；请稍后重试，或检查 Windows 蓝牙设置。")
@@ -1497,9 +1862,21 @@ class SettingsController(QObject):
         # failed automatic re-pair must not skip either follow-up step. This
         # is the field complaint "删除配对成功，但没有添加、没有重启服务".
         removed = stage in bluetooth_repair.STAGES_AFTER_UNPAIR
-        # unverified 表示配对命令已完成、只是枚举超时无法确认；既不能当作
-        # "已移除"让用户去重加设备，也不能计入连续失败把它退避到 60 分钟。
+        # unverified 表示配对命令已完成、只是枚举超时无法确认；
+        # no_advertisement 表示扫描阶段就没发现遥控器、旧配对根本没动。
+        # 两者都是良性结果：既不能当作"已移除"让用户去重加设备，也不能
+        # 计入连续失败把它退避到 60 分钟，更不能重启服务（配对没变化，
+        # 重启只会打断 bridge、并把用户拖回反复重连的循环）。
+        benign = stage in bluetooth_repair.BENIGN_STAGES
         unverified = stage == "unverified"
+        no_advertisement = stage == "no_advertisement"
+        unpair_failed = stage == "unpair_failed"
+        # no_advertisement / unpair_failed both leave the Windows pairing
+        # untouched. In the 2026-11-20 field log four manual clicks ended this
+        # way and each one started a 15-minute cooldown, which is why the
+        # automatic path never ran. Only a real change may re-baseline.
+        pairing_changed = ok or removed
+        battery_missing = self._remote_battery_level is None
         if isinstance(new_key, str) and new_key:
             # Windows 重新配对后换了 AEP ContainerId；保存的 key 仍与 PnP
             # ContainerId 一致，接收侧按设备自身的 PnP ContainerId 复核。
@@ -1508,22 +1885,35 @@ class SettingsController(QObject):
             self._log_pairing_repair(
                 "aep_container_id_changed", new_key[:12])
         self._auto_repair_in_flight = False
+        # 无论成功、失败还是没扫到广播，都进入自动重连监控：配对可能正在
+        # Windows 后台完成，服务也可能需要在遥控器真正出现后重启。
+        now_ts = time.time()
+        self._repair_followup_until = now_ts + 300.0
+        self._repair_followup_last_restart = 0.0
+        self._repair_followup_logged = False
         self._set_bluetooth_state(
-            needed=not ok and not unverified,
+            needed=not ok and (not benign or battery_missing),
             busy=False,
             status=("连接正常" if ok else
                     "配对已完成，等待服务确认" if unverified else
+                    "未发现遥控器广播，配对未改动" if no_advertisement else
+                    "移除配对失败，配对未改动" if unpair_failed else
                     "旧配对已移除，请重新添加设备" if removed else
                     "修复未成功，可重试"),
         )
-        # A manual repair also re-baselines the policy: otherwise the
-        # reconnect it causes would immediately look like a new trigger.
-        # unverified 不算失败，也不要把已完成的配对记成一次退避。
-        pairing_autofix.record_repair(self._autofix_state, key,
-                                      ok=ok or unverified)
+        # Every attempt gets a short throttle so a 25-second scan is not
+        # repeated on every maintenance tick. Only a repair that actually
+        # changed the Windows pairing may re-baseline / start the 15-minute
+        # cooldown; a no-op manual click must not block the automatic path.
+        pairing_autofix.record_attempt(self._autofix_state, key)
+        if pairing_changed:
+            pairing_autofix.record_repair(
+                self._autofix_state, key, ok=ok or benign)
         pairing_autofix.save_state(self._config_root, self._autofix_state)
         message = detail or "自动修复未完成，请重试。"
-        if removed and not unverified:
+        if unpair_failed and not automatic:
+            message += " 请在 Windows 设置 → 蓝牙中先删除这台遥控器再试。"
+        if removed and not benign:
             message += (" 已打开「蓝牙设置」，请选择「添加蓝牙或其他设备」重新添加遥控器。"
                         if not automatic else
                         " 请在设备页点击「蓝牙设置」，选择「添加蓝牙或其他设备」重新添加遥控器。")
@@ -1531,11 +1921,24 @@ class SettingsController(QObject):
         if (automatic and not ok
                 and pairing_autofix.repairs_exhausted(self._autofix_state, key)):
             message += " 已连续多次自动修复失败，请在 Windows 蓝牙设置中删除后重新添加设备。"
+        # 配对没变化但电量仍不显示时，重启服务重新初始化 GATT/电量订阅；
+        # 否则用户点「修复连接」后只看到异常文案、服务却什么都不做。
+        restart_after_noop = (
+            not ok and not removed and battery_missing
+            and self._automatic_restart_allowed(now_ts)
+        )
+        if restart_after_noop:
+            self._auto_restart_attempts += 1
+            self._auto_restart_last_at = now_ts
+            self._repair_followup_last_restart = now_ts
+            message += " 电量未上报，服务已重新启动。"
+        # 无论结果如何都重新给电量遥测一个完整宽限期。
+        self._battery_missing_since = None
         if ok:
             self._auto_restart_attempts = 0
             self._auto_restart_last_at = 0.0
             self._pairing_broken_polls = 0
-        if removed and not unverified and not automatic:
+        if removed and not benign and not automatic:
             # A background automatic retry must never pop a Settings window
             # on its own; a manual click is the user asking for guidance.
             try:
@@ -1548,10 +1951,11 @@ class SettingsController(QObject):
         # complaint said "无法实现重启服务".
         self._remote_repair_restart_pending = False
         self.refreshRemoteDevices()
-        if ok or removed:
+        if ok or removed or restart_after_noop:
             QTimer.singleShot(0, self.restartBridge)
         self._log_pairing_repair(
-            stage or "unknown", "restart" if (ok or removed) else "no_restart")
+            stage or "unknown",
+            "restart" if (ok or removed or restart_after_noop) else "no_restart")
 
     def _pairing_host_unconfirmed(self) -> bool:
         """True when the bridge itself reports a stale Chromecast HID host.
@@ -1571,7 +1975,15 @@ class SettingsController(QObject):
         """
 
         raw = str(self._raw_input_state or "")
-        return "source_unconfirmed" in raw or "hid_source" in raw
+        # radio_ambiguous 表示接收进程拿不到默认蓝牙适配器：重启服务不可能
+        # 让 WinRT 的 get_default_async() 恢复，只会陷入「重启→同样失败→再
+        # 重启」的死循环（现场 0.3.41 日志反复出现）。归入「重启修不好」，
+        # 交给真正的配对修复 / 用户处理，不再每 20 秒空转一次。
+        return (
+            "source_unconfirmed" in raw
+            or "hid_source" in raw
+            or "radio_ambiguous" in raw
+        )
 
     def _pairing_identity_mismatch(self) -> bool:
         """积极证据：设备在线，但选中设备的按键身份/布局确实不符。
@@ -1595,6 +2007,239 @@ class SettingsController(QObject):
         # capture_failed 是 client 的默认/兜底 reason（管道失败、清理失败、
         # 关机/超距都会落入），只有明确带身份语义的变体才算证据。
         return raw == "chromecast_hid_capture_failed"
+
+    def _stop_idle_remote_monitor(self) -> None:
+        monitor, self._idle_remote_monitor = self._idle_remote_monitor, None
+        if monitor is not None:
+            monitor.stop()
+
+    def _sync_idle_remote_monitor(self) -> None:
+        """Take over link observation when there is no bridge to publish it."""
+
+        wanted = (
+            not self._bridge_running
+            and bool(self.activeRemoteKey)
+            and bool(self.activeRemoteReady)
+            and not self._application_exit_intent.is_set()
+            and not self._application_exit_requested
+            and not self._application_exit_confirmed
+        )
+        if not wanted:
+            self._stop_idle_remote_monitor()
+            return
+        monitor = self._idle_remote_monitor
+        if monitor is not None and getattr(monitor, "_selected_key", "") == self.activeRemoteKey:
+            # The polling thread can exit on a WinRT hiccup. Treat a missing
+            # `running` attribute as alive so lightweight test doubles keep
+            # working, but restart real monitors that are no longer alive.
+            running = getattr(monitor, "running", None)
+            if running is None or running:
+                return
+        self._stop_idle_remote_monitor()
+        from . import ble_connection_monitor
+        try:
+            monitor = ble_connection_monitor.RemoteConnectionMonitor(
+                config_root=self._config_root,
+                watch_keys=[self.activeRemoteKey],
+                selected_key=self.activeRemoteKey,
+                poll_seconds=_IDLE_REMOTE_POLL_SECONDS,
+                logger=logging_setup.get_logger(self._config_root),
+            )
+            started = monitor.start()
+        except Exception:  # noqa: BLE001 - passive observation is optional
+            started = False
+        if started:
+            self._idle_remote_monitor = monitor
+            logging_setup.get_logger(self._config_root).info(
+                "idle remote monitor started while service stopped: key=%s",
+                self.activeRemoteKey[:12],
+            )
+
+    def _idle_remote_connected(self) -> bool:
+        monitor = self._idle_remote_monitor
+        if monitor is None:
+            return False
+        try:
+            row = monitor.snapshot().get(self.activeRemoteKey) or {}
+        except Exception:  # noqa: BLE001 - never let observation break the UI timer
+            return False
+        return row.get("connected") is True
+
+    def _stop_advertisement_watcher(self) -> None:
+        watcher, self._advertisement_watcher = self._advertisement_watcher, None
+        if watcher is not None:
+            watcher.stop()
+
+    def _sync_advertisement_watcher(self) -> None:
+        """Keep a read-only BLE advertisement watcher alive for known remotes.
+
+        Only the Chromecast profile needs it: the watcher matches the Google
+        HID advertisement signature, and identity is still confirmed by the
+        saved ContainerId digest when the receiver opens the device.
+        """
+
+        from . import ble_advertisement_watcher
+
+        key = self.activeRemoteKey
+        wanted = (
+            self._advertisement_watcher_enabled
+            and bool(key)
+            and bool(self.activeRemoteReady)
+            and remote_selection.profile_for_key(
+                self._remote_selection(), key) == remote_selection.CHROMECAST_PROFILE
+            and not self._application_exit_intent.is_set()
+            and not self._application_exit_requested
+            and not self._application_exit_confirmed
+        )
+        if not wanted:
+            self._stop_advertisement_watcher()
+            return
+        watcher = self._advertisement_watcher
+        if watcher is not None:
+            # The watcher is a child process: it can die while the settings
+            # window stays open. `start()` already rate-limits restarts, so
+            # revive it here instead of losing the "remote came back" signal.
+            running = getattr(watcher, "running", None)
+            if running is None or running:
+                return
+            self._stop_advertisement_watcher()
+        try:
+            watcher = ble_advertisement_watcher.AdvertisementWatcher(
+                self._config_root,
+                logger=logging_setup.get_logger(self._config_root),
+            )
+            started = watcher.start()
+        except Exception:  # noqa: BLE001 - 可选观察通道，绝不阻断设置界面
+            started = False
+        if started:
+            self._advertisement_watcher = watcher
+
+    def _react_to_advertisement(self, now: float) -> None:
+        """A fresh advertisement is a new physical arrival: reconnect now."""
+
+        from . import ble_advertisement_watcher
+
+        if not self._advertisement_watcher_enabled:
+            return
+        status = ble_advertisement_watcher.read_status(self._config_root, now=now)
+        if status is None:
+            return
+        seq, observed_at = status["seq"], status["observed_at"]
+        previous = self._last_advertisement_observed_at
+        gap = observed_at - previous if previous else ble_advertisement_watcher.BURST_GAP_SECONDS
+        self._last_advertisement_observed_at = observed_at
+        if seq == self._last_advertisement_seq or gap < ble_advertisement_watcher.BURST_GAP_SECONDS:
+            return
+        if now - self._last_advertisement_reaction_at < _ADVERTISEMENT_ACTION_COOLDOWN_SECONDS:
+            return
+        self._last_advertisement_seq = seq
+        self._last_advertisement_reaction_at = now
+        try:
+            logging_setup.get_logger(self._config_root).info(
+                "remote advertisement detected: seq=%s rssi=%s running=%s",
+                seq, status["rssi"], self._bridge_running)
+        except Exception:  # noqa: BLE001 - 日志失败不影响秒级重连
+            pass
+        # 广播比 Windows 的 AEP 状态早得多，且证明遥控器真的回来了：清掉
+        # 所有「已经等够了、停止自愈」的预算，避免久未重连后必须人工点。
+        self._auto_restart_attempts = 0
+        self._auto_restart_last_at = 0.0
+        self._auto_start_last_at = 0.0
+        self._bridge_stopped_by_user = False
+        if not self._bridge_running:
+            # 占住自动启动节流，避免同一轮维护里 AEP 轮询又拉起一次。
+            self._auto_start_last_at = now
+            self._set_launch_status("检测到遥控器广播，正在自动启动服务…")
+            self.startBridge()
+            return
+        woken = bridge_launcher.reconnect_in_process_bridge_now()
+        self._set_launch_status("检测到遥控器广播，正在快速连接…")
+        if woken is True:
+            QTimer.singleShot(
+                _ADVERTISEMENT_VERIFY_DELAY_MS,
+                self._verify_advertisement_reconnect,
+            )
+            return
+        # 接收进程已经因不可恢复原因停在那里：只有重建服务能重新枚举设备。
+        if self._automatic_restart_allowed(now):
+            self._auto_restart_attempts += 1
+            self._auto_restart_last_at = now
+            self._log_pairing_repair("advertisement", "restart")
+            QTimer.singleShot(0, self.restartBridge)
+            return
+        # 正在做别的操作（忙碌/语音中）：等这一轮检查再试，别把广播事件丢掉。
+        QTimer.singleShot(
+            _ADVERTISEMENT_VERIFY_DELAY_MS,
+            self._verify_advertisement_reconnect,
+        )
+
+    def _verify_advertisement_reconnect(self) -> None:
+        """Waking the backoff was not enough: rebuild the stale HID/GATT link."""
+
+        if self._bridge_connected or not self._bridge_running:
+            return
+        now = time.time()
+        if not self._automatic_restart_allowed(now):
+            return
+        self._auto_restart_attempts += 1
+        self._auto_restart_last_at = now
+        self._log_pairing_repair("advertisement", "restart_unconfirmed")
+        self._set_launch_status("遥控器正在广播，正在重建服务连接…")
+        QTimer.singleShot(0, self.restartBridge)
+
+    def _maybe_auto_start_bridge(self, now: float) -> None:
+        """Start the service on remote return without waiting for a click."""
+
+        connected = self._idle_remote_connected()
+        if not connected:
+            # A manual stop only lasts while the remote stays linked. Once it
+            # leaves, the next approach is a new physical event and may auto-start.
+            self._bridge_stopped_by_user = False
+            self._auto_start_last_at = 0.0
+            return
+        if (
+            self._bridge_running
+            or self._bridge_stopped_by_user
+            or self._get_bridge_launch_busy()
+            or self._bridge_recovery_running
+            or self._remote_selection_busy
+            or self._remote_save_uncertain
+            or self._get_input_capture_in_use()
+            or self._endpoint_preflight_busy
+            or now - self._auto_start_last_at < _AUTO_START_COOLDOWN_SECONDS
+        ):
+            return
+        self._auto_start_last_at = now
+        self._set_launch_status("检测到遥控器回连，正在自动启动遥控器服务…")
+        self.startBridge()
+
+    def _auto_restore_stopped_bridge(self, now: float) -> None:
+        """Restore a service that should run even with no remote event.
+
+        Advertisements and AEP reconnects are optional accelerators, not the
+        authority for service lifetime. Once the user enabled auto-start or
+        started the service, a stopped process is a fault: retry it on the
+        maintenance tick after a cooldown until it comes back or the user
+        explicitly stops it.
+        """
+
+        if (
+            not self._bridge_desired_running
+            or self._bridge_stopped_by_user
+            or self._bridge_running
+            or self._start_bridge_requested
+            or self._get_bridge_launch_busy()
+            or self._bridge_recovery_running
+            or self._remote_selection_busy
+            or self._remote_save_uncertain
+            or self._get_input_capture_in_use()
+            or self._endpoint_preflight_busy
+            or now - self._auto_restore_last_at < _AUTO_START_COOLDOWN_SECONDS
+        ):
+            return
+        self._auto_restore_last_at = now
+        self._set_launch_status("遥控器服务已停止，正在自动恢复…")
+        self.startBridge()
 
     @Slot(bool)
     def runAutomaticMaintenance(self, restartNeeded: bool) -> None:
@@ -1628,6 +2273,88 @@ class SettingsController(QObject):
         state = self._remote_connection_states.get(key) or {}
         connected = state.get("connected")
         connected = connected if connected is True or connected is False else None
+        # 一台电脑多只遥控：只在本机当前只连着一只、且不是当前用户时自动
+        # 切换 active key，config.switch_remote_settings 会把按键/语音配置
+        # 一起切过去。忙/未扫描/修复中不切换，避免打断正在进行的流程。
+        if (
+            self.autoSwitchRemoteUser
+            and not self._remote_selection_busy
+            and not self._remote_scan_busy
+            and self._remote_scan_valid
+            and not self._auto_repair_in_flight
+        ):
+            from . import remote_selection
+            known = {row["key"] for row in self._remote_devices
+                     if row["profile"] in remote_selection.KNOWN_PROFILES}
+            candidates = [
+                candidate
+                for candidate, row in self._remote_connection_states.items()
+                if row.get("connected") is True
+                and candidate != key
+                and candidate in known
+            ]
+            if len(candidates) == 1:
+                self.useRemoteDevice(candidates[0])
+                return
+        # 服务未运行时 bridge 自己的被动监视器已随进程退出，必须由设置窗口
+        # 接手观察；一旦 Windows 报告选中的遥控器回连就直接拉起服务，后续
+        # 的连接/配对修复继续走下面已有的全自动路径。
+        self._sync_idle_remote_monitor()
+        self._sync_advertisement_watcher()
+        self._react_to_advertisement(now)
+        self._maybe_auto_start_bridge(now)
+        self._auto_restore_stopped_bridge(now)
+        # 用户现场判据：Windows 的「已连接」不等于遥控器可用；右下角电量
+        # 组件不显示才是真正不可用。服务运行时迟迟收不到 GATT 电量即触发
+        # 自动修复，宽限期避免把正常的连接初始化误判为损坏。
+        battery_missing = self._bridge_running and self._remote_battery_level is None
+        if battery_missing:
+            if self._battery_missing_since is None:
+                self._battery_missing_since = now
+        else:
+            self._battery_missing_since = None
+        battery_grace = (
+            FAKE_CONNECTION_GRACE_SECONDS if connected is True
+            else BATTERY_MISSING_GRACE_SECONDS
+        )
+        battery_unavailable = (
+            self._battery_missing_since is not None
+            and now - self._battery_missing_since >= battery_grace
+        )
+        # A→B→A 回连：Windows 会自动连上且电量正常，但旧的 HID 租约可能
+        # 已经失效，按键依然不动。检测到新的回连时刻就自动重建服务，无需
+        # 用户点「修复连接」。
+        reconnected = (
+            self._remote_connected_at is not None
+            and self._remote_connected_at != self._handled_connected_at
+        )
+        if reconnected:
+            self._handled_connected_at = self._remote_connected_at
+            if self._bridge_running and self._automatic_restart_allowed(now):
+                self._auto_restart_attempts += 1
+                self._auto_restart_last_at = now
+                self._repair_followup_until = now + 300.0
+                self._repair_followup_last_restart = now
+                self._repair_followup_logged = False
+                self._log_pairing_repair("reconnect", "restart")
+                self._set_launch_status("遥控器已回连，正在自动重建服务连接…")
+                QTimer.singleShot(2000, self.restartBridge)
+                return
+        # 修复后的全自动闭环：Windows 的「已连接」会骗人，仍以电量组件出现
+        # 作为遥控器真的重新可用的判据；期间自动重启服务直到它出现。
+        followup_active = now < self._repair_followup_until
+        if followup_active and self._remote_battery_level is not None:
+            self._repair_followup_until = 0.0
+            self._auto_restart_attempts = 0
+            if self._bluetooth_repair_needed:
+                self._set_bluetooth_state(
+                    needed=False, busy=False, status="连接正常")
+            self._log_pairing_repair("reconnect_followup", "connected")
+            followup_active = False
+        elif self._repair_followup_until and not followup_active:
+            if not self._repair_followup_logged:
+                self._log_pairing_repair("reconnect_followup", "timeout")
+                self._repair_followup_logged = True
         dirty = False
         flapping = False
         if key:
@@ -1636,8 +2363,6 @@ class SettingsController(QObject):
             changed, flapping = pairing_autofix.observe_connection(
                 self._autofix_state, key, connected, now=now)
             dirty |= changed
-        if dirty:
-            pairing_autofix.save_state(self._config_root, self._autofix_state)
 
         host_unconfirmed = self._pairing_host_unconfirmed()
         # 自动解绑只认"设备在线但身份不符"的积极证据；source_unconfirmed /
@@ -1647,8 +2372,22 @@ class SettingsController(QObject):
             self._pairing_broken_polls += 1
         else:
             self._pairing_broken_polls = 0
-        pairing_broken = self._pairing_broken_polls >= 3
-        repair_signal = bool(flapping or pairing_broken)
+        # 2026-11-20 现场：用户每几秒重启一次服务，内存中的 3 轮计数永远
+        # 攒不满；把首次异常时刻写进持久状态，跨重启仍能判定持续异常。
+        mismatch_changed, mismatch_persistent = (
+            pairing_autofix.observe_identity_mismatch(
+                self._autofix_state, key, identity_mismatch, now=now)
+        )
+        dirty |= mismatch_changed
+        if dirty:
+            pairing_autofix.save_state(self._config_root, self._autofix_state)
+        # 已连接但接收侧报身份未确认＝遥控器从别的设备切回来后的典型症状，
+        # 2 轮（约 1 秒）即可确认，保证切换设备无感自愈。
+        broken_threshold = 2 if connected is True else 3
+        pairing_broken = (
+            self._pairing_broken_polls >= broken_threshold
+            or mismatch_persistent)
+        repair_signal = bool(flapping or pairing_broken or battery_unavailable)
 
         if repair_signal and not self._bluetooth_repair_needed:
             # The button appears whenever the policy sees real pairing damage.
@@ -1657,7 +2396,8 @@ class SettingsController(QObject):
             self._set_bluetooth_state(
                 needed=True,
                 busy=self._auto_repair_in_flight,
-                status=("检测到蓝牙配对异常" if pairing_broken
+                status=("遥控器电量未上报，遥控器不可用" if battery_unavailable
+                        else "检测到蓝牙配对异常" if pairing_broken
                         else "连接状态反复切换"),
             )
 
@@ -1666,15 +2406,36 @@ class SettingsController(QObject):
         if self._auto_repair_in_flight or self._remote_selection_busy:
             return
         if repair_due:
+            if battery_unavailable and not (flapping or pairing_broken):
+                # Make the new trigger explicit in app.log for field diagnosis.
+                self._log_pairing_repair("battery_missing", "auto_trigger")
             self._set_launch_status(
                 "检测到遥控器配对异常；正在自动重建 Windows 配对…"
             )
             self._begin_pairing_repair(key, automatic=True)
             return
+        if (
+            followup_active and self._remote_battery_level is None
+            and not self._auto_repair_in_flight
+            and now - self._repair_followup_last_restart >= 20.0
+            and self._auto_restart_attempts < 3
+            and self._automatic_restart_allowed(now)
+        ):
+            # 配对已修复但遥控器还没真正回来：自动重启服务重新枚举 HID/GATT，
+            # 不需要用户再点一次「修复连接」。预算与冷却限制防止无限重启。
+            self._repair_followup_last_restart = now
+            self._auto_restart_attempts += 1
+            self._auto_restart_last_at = now
+            self._log_pairing_repair("reconnect_followup", "restart")
+            self._set_launch_status("配对已修复，正在自动重启服务确认遥控器重连…")
+            QTimer.singleShot(0, self.restartBridge)
+            return
         if not restartNeeded:
             # A single healthy frame inside a source_unconfirmed restart
             # loop must not reset the budget and let the loop run forever.
-            if not host_unconfirmed:
+            # Battery still missing means the remote is unusable, so keep the
+            # restart budget too.
+            if not host_unconfirmed and not battery_unavailable:
                 self._auto_restart_attempts = 0
             return
         if host_unconfirmed:
@@ -1926,22 +2687,61 @@ class SettingsController(QObject):
         value = bool(value)
         if not value:
             self._output_endpoint_restart_required = False
+        if value:
+            self._bridge_stopped_by_user = False
+            self._stop_idle_remote_monitor()
         if value == self._bridge_running:
             return
         self._bridge_running = value
         self.bridgeRunningChanged.emit()
         self.trayStateChanged.emit()
 
+    def _connected_bubble_text(self) -> str:
+        """托盘气泡文案：用户名（或唯一编号）+ 已连接 + 当前电量。"""
+
+        name = self.activeRemoteUserName.strip()
+        if not name:
+            key = self.activeRemoteKey
+            name = key[:6].upper() if key else ""
+        level = self._remote_battery_level
+        battery_text = f"{int(level)}%" if level is not None else "电量未知"
+        return f"{name} 已连接 · 电量 {battery_text}" if name else (
+            f"遥控器已连接 · 电量 {battery_text}")
+
+    def _maybe_notify_remote_connected(self) -> None:
+        """连接且电量组件正常显示时弹一次托盘气泡（3 秒后自动消失）。"""
+
+        if not self._connected_bubble_armed:
+            return
+        if (
+            not self._bridge_connected
+            or self._aep_disconnected
+            or self._remote_battery_level is None
+            or not self.activeRemoteKey
+        ):
+            return
+        self._connected_bubble_armed = False
+        self.remoteConnectedNotificationRequested.emit(
+            self._connected_bubble_text())
+
     def _set_bridge_connected(self, value: bool) -> None:
         value = bool(value)
+        if value and self._aep_disconnected:
+            # Stale bridge runtime state must not resurrect a "已连接" chip
+            # after Windows has told us the remote is gone.
+            value = False
         if value == self._bridge_connected:
             return
         self._bridge_connected = value
+        if not value:
+            # 断开后重新武装，下次真正连上再弹一次。
+            self._connected_bubble_armed = True
         self.bridgeConnectedChanged.emit()
         # 连接翻转后重画托盘徽章：启动时槽位先于连接到位，首轮刷新会被
         # "未连接"拦掉并把徽章文件删掉，槽位不变就永远轮不到重画。
         self._refresh_voice_tray_badge()
         self.trayStateChanged.emit()
+        self._maybe_notify_remote_connected()
 
     def _set_bridge_connection_state(self, value: str) -> None:
         value = str(value)
@@ -1982,9 +2782,16 @@ class SettingsController(QObject):
             if status is not None
             else None
         )
+        if self._aep_disconnected:
+            # The bridge's cached telemetry can still carry a battery reading
+            # after Windows has already disconnected the remote.
+            battery_level = None
         if battery_level != self._remote_battery_level:
             self._remote_battery_level = battery_level
             self.remoteBatteryChanged.emit()
+            # 可用性判据是「已连接 + 电量组件显示」：电量到位而连接标志
+            # 早已为 True 时，也要在这里补一次气泡。
+            self._maybe_notify_remote_connected()
 
         from . import remote_selection
         detected_profile = remote_selection.profile_for_model_number(
@@ -4239,6 +5046,296 @@ class SettingsController(QObject):
     def applicationLaunchTarget(self, text: str) -> str:
         return settings_ui.application_target_for_launch_text(text)
 
+    @Slot(str, result=bool)
+    def isCloseApplicationChoiceText(self, text: str) -> bool:
+        return settings_ui.is_close_application_choice_text(text)
+
+    @Slot(str, str, result=str)
+    def closeApplicationText(self, mode: str, target: str) -> str:
+        return settings_ui.close_application_text(mode, target)
+
+    @Slot(str, result=bool)
+    def isSwitchApplicationText(self, text: str) -> bool:
+        return settings_ui.is_switch_application_text(text)
+
+    @Slot(str, result=bool)
+    def isSwitchApplicationChoiceText(self, text: str) -> bool:
+        return settings_ui.is_switch_application_choice_text(text)
+
+    @Slot(str, str, str, result=str)
+    def switchApplicationText(self, process: str, name: str, hint: str) -> str:
+        return settings_ui.switch_application_text(process, name, hint)
+
+    @Slot(str, result=str)
+    def switchApplicationTarget(self, text: str) -> str:
+        return settings_ui.switch_application_target_for_text(text)
+
+    @Slot(str, result=str)
+    def switchApplicationHint(self, text: str) -> str:
+        return settings_ui.switch_application_hint_for_text(text)
+
+    @Slot(str, result=bool)
+    def isFocusInputText(self, text: str) -> bool:
+        return settings_ui.is_focus_input_action_text(text)
+
+    @Slot(str, result=bool)
+    def isCompositeText(self, text: str) -> bool:
+        return settings_ui.is_composite_action_text(text)
+
+    @Slot(str, result=str)
+    def compositeNameForText(self, text: str) -> str:
+        return settings_ui.composite_name_for_text(text)
+
+    @Slot(result=list)
+    def savedCompositeActions(self) -> List[dict]:
+        """列出当前配置里已登记的组合动作，供弹窗直接复用。"""
+        items = []
+        for text, steps in settings_ui.composite_registry_items():
+            name = settings_ui.composite_name_for_text(text) or str(text).strip()
+            items.append({
+                "text": str(text).strip(),
+                "name": name,
+                "stepCount": len(steps),
+            })
+        items.sort(key=lambda item: (item["name"], item["text"]))
+        return items
+
+    @Slot(str, result=bool)
+    def isMouseMacroText(self, text: str) -> bool:
+        return settings_ui.is_mouse_macro_action_text(text)
+
+    @Slot(str, result=str)
+    def mouseMacroStepsJson(self, text: str) -> str:
+        """把一行「录制鼠标路径」文本还原成可编辑的步骤 JSON。"""
+        action = settings_ui.mouse_macro_action_for_text(str(text or ""))
+        if action is None:
+            return "[]"
+        try:
+            return json.dumps(
+                mouse_macro.serialize_steps(action.mouse_steps), ensure_ascii=False
+            )
+        except (TypeError, ValueError):
+            return "[]"
+
+    @Slot(str, result=str)
+    def mouseMacroNameForText(self, text: str) -> str:
+        return settings_ui.mouse_macro_name_for_text(text)
+
+    @Slot(str, result=str)
+    def mouseMacroCardText(self, text: str) -> str:
+        """主按键卡片只显示录制名称，不让内部前缀挤掉文字。"""
+        return settings_ui.mouse_macro_card_display_text(text)
+
+    @Slot(result=list)
+    def savedMouseMacroActions(self) -> List[dict]:
+        """列出当前配置里已登记的鼠标路径，供录制弹窗直接复用。"""
+        items = []
+        for text, action in settings_ui.mouse_macro_registry_items():
+            name = settings_ui.mouse_macro_name_for_text(text) or str(text).strip()
+            items.append({
+                "text": str(text).strip(),
+                "name": name,
+                "stepCount": len(action.mouse_steps),
+            })
+        items.sort(key=lambda item: (item["name"], item["text"]))
+        return items
+
+    @Slot(str, str, result=str)
+    def mouseMacroTextFromJson(self, steps_json: str, name: str = "") -> str:
+        """编辑弹窗确认后生成按键页文本；空串表示步骤或名称不合法。"""
+        try:
+            raw = json.loads(steps_json or "[]")
+            action = mouse_macro.action_for_steps(raw, name=name)
+            action.to_dict()
+        except (TypeError, ValueError, KeyError):
+            return ""
+        text = settings_ui.mouse_macro_action_text(action)
+        settings_ui.register_mouse_macro_action(text, action)
+        return text
+
+    @Slot(str, result=str)
+    def mouseMacroTextFromActionJson(self, action_json: str) -> str:
+        """把完整的鼠标宏动作 JSON 转成按键页文本并登记配置。"""
+        try:
+            action = key_mapping.ButtonAction.from_dict(json.loads(action_json or "{}"))
+        except (TypeError, ValueError, KeyError):
+            return ""
+        if action.kind != key_mapping.ActionKind.MOUSE_MACRO:
+            return ""
+        text = settings_ui.mouse_macro_action_text(action)
+        settings_ui.register_mouse_macro_action(text, action)
+        return text
+
+    @Slot(result=bool)
+    def startMouseMacroRecording(self) -> bool:
+        return mouse_macro.MouseMacroRecorder.shared().start()
+
+    @Slot(result=bool)
+    def mouseMacroRecordingActive(self) -> bool:
+        return mouse_macro.MouseMacroRecorder.shared().recording
+
+    @Slot(result=str)
+    def stopMouseMacroRecording(self) -> str:
+        steps = mouse_macro.MouseMacroRecorder.shared().stop()
+        return json.dumps(mouse_macro.serialize_steps(steps), ensure_ascii=False)
+
+    @Slot(result=str)
+    def mouseMacroRecordingError(self) -> str:
+        return mouse_macro.MouseMacroRecorder.shared().error
+
+    @Slot(result=str)
+    def focusInputActionText(self) -> str:
+        return "聚焦输入框"
+
+    @Slot(str, result=str)
+    def focusActionPayload(self, text: str) -> str:
+        """把一行「聚焦输入框」文本还原成弹窗可编辑的配置。"""
+
+        try:
+            action = settings_ui._display_to_action(str(text or ""))
+        except Exception:
+            action = None
+        if action is None or action.kind != key_mapping.ActionKind.FOCUS_INPUT:
+            return '{"mode": "auto"}'
+        payload = {"mode": action.focus_mode}
+        if action.focus_mode == key_mapping.FOCUS_MODE_ELEMENT:
+            payload["signature"] = action.focus_signature
+        elif action.focus_mode == key_mapping.FOCUS_MODE_SHORTCUT:
+            payload["keys"] = list(action.focus_keys)
+        elif action.focus_mode == key_mapping.FOCUS_MODE_POINT:
+            payload["point"] = [
+                float(action.focus_point[0]),
+                float(action.focus_point[1]),
+            ]
+        return json.dumps(payload, ensure_ascii=False)
+
+    @Slot(str, str, result=str)
+    def focusActionTextFromPayload(self, mode: str, payload_json: str) -> str:
+        """用弹窗选好的方式与学习数据生成按键页文本；空串表示配置不完整。"""
+
+        try:
+            payload = json.loads(payload_json or "{}")
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(payload, dict):
+            return ""
+        try:
+            focus_mode = key_mapping.normalize_focus_mode(mode)
+            options = {"focus_mode": focus_mode}
+            if focus_mode == key_mapping.FOCUS_MODE_ELEMENT:
+                signature = str(payload.get("signature") or "").strip()
+                if not signature:
+                    return ""
+                options["focus_signature"] = signature
+            elif focus_mode == key_mapping.FOCUS_MODE_SHORTCUT:
+                raw_keys = payload.get("keys")
+                if not isinstance(raw_keys, (list, tuple)):
+                    return ""
+                keys = tuple(
+                    str(key).strip().lower()
+                    for key in raw_keys
+                    if str(key).strip()
+                )
+                if not keys:
+                    return ""
+                options["focus_keys"] = keys
+            elif focus_mode == key_mapping.FOCUS_MODE_POINT:
+                raw_point = payload.get("point")
+                if not isinstance(raw_point, (list, tuple)) or len(raw_point) != 2:
+                    return ""
+                options["focus_point"] = (
+                    min(max(float(raw_point[0]), 0.0), 1.0),
+                    min(max(float(raw_point[1]), 0.0), 1.0),
+                )
+            action = key_mapping.ButtonAction(
+                key_mapping.ActionKind.FOCUS_INPUT, **options
+            )
+            action.to_dict()
+        except (TypeError, ValueError):
+            return ""
+        text = settings_ui.focus_action_text(action)
+        settings_ui.register_focus_action(text, action)
+        return text
+
+    @Slot(result=str)
+    def captureFocusElement(self) -> str:
+        signature = input_focus_windows.capture_focused_input()
+        if not signature:
+            return ""
+        return json.dumps(signature, ensure_ascii=False)
+
+    @Slot(result=str)
+    def captureFocusPoint(self) -> str:
+        point = input_focus_windows.capture_cursor_point()
+        if not point:
+            return ""
+        return json.dumps(point, ensure_ascii=False)
+
+    @Slot(result=list)
+    def compositeStepCatalog(self) -> List[dict]:
+        return [
+            {"kind": kind, "label": label, "param": param}
+            for kind, label, param in settings_ui.composite_step_catalog()
+        ]
+
+    @Slot(str, str, result=str)
+    def compositeActionTextFromJson(self, steps_json: str, name: str = "") -> str:
+        """把弹窗里排好序的子动作转成按键页显示文本，并登记配置。
+
+        返回空串表示有任何一步不合法；界面据此提示用户，不写入模型。
+        """
+
+        try:
+            raw = json.loads(steps_json or "[]")
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(raw, list) or not raw:
+            return ""
+        if len(raw) > key_mapping.MAX_COMPOSITE_STEPS:
+            return ""
+        try:
+            steps = tuple(
+                key_mapping.ButtonAction.from_dict(item) for item in raw
+            )
+        except (KeyError, TypeError, ValueError):
+            return ""
+        for step in steps:
+            if step.kind not in key_mapping.COMPOSITE_STEP_KINDS:
+                return ""
+        try:
+            composite_name = key_mapping.normalize_composite_name(name)
+        except (TypeError, ValueError):
+            return ""
+        text = settings_ui.composite_action_text(steps, composite_name)
+        settings_ui.register_composite_steps(text, steps, composite_name)
+        return text
+
+    @Slot(str, result=str)
+    def compositeStepsJson(self, text: str) -> str:
+        """返回一行「组合动作」文本对应的子动作列表，供编辑弹窗回填。"""
+
+        steps = settings_ui.composite_steps_for_text(text)
+        if not steps:
+            return "[]"
+        try:
+            return json.dumps(
+                [step.to_dict() for step in steps], ensure_ascii=False
+            )
+        except (TypeError, ValueError):
+            return "[]"
+
+    @Slot(str, str, result=int)
+    def syncCompositeMouseMacroRename(self, old_text: str, new_text: str) -> int:
+        """鼠标路径改名后同步组合动作快照，并刷新当前映射卡片文字。"""
+        old_name = settings_ui.mouse_macro_name_for_text(old_text)
+        new_name = settings_ui.mouse_macro_name_for_text(new_text)
+        if not old_name or not new_name or old_name == new_name:
+            return 0
+        renamed = settings_ui.rename_mouse_macro_in_composites(old_name, new_name)
+        for old_display, new_display in renamed.items():
+            self._model.relabelActions(old_display, new_display)
+        return len(renamed)
+
     def _get_voice_slot_options(self) -> List[str]:
         return [
             settings_ui.voice_slot_display(slot)
@@ -5425,12 +6522,13 @@ class SettingsController(QObject):
         )
 
     def _on_vokie_plugin_disconnected(self) -> None:
-        # 插件关了或连接断了，它带来的语音键已经没有意义，直接从配置里清掉。
-        self._release_voice_plugin_keys()
+        # 临时断线只更新状态，不删插件语音键：行和按键绑定都留着，插件重连
+        # 后按快捷键认回同一条，用户不用重新设置按键。真正删键只发生在用户
+        # 主动断开（disconnectVoicePlugin）或插件不再提供该模式时。
         self.voicePluginStateChanged.emit()
         self.voiceKeyConfigsChanged.emit()
         self._set_status_message(
-            "MoteDeck2Vokie 插件已断开，插件提供的语音键已清除。",
+            "MoteDeck2Vokie 插件已断开，插件语音键已保留，重连后自动恢复。",
             self._VOICE_PAGE_INDEX,
         )
 
@@ -5918,6 +7016,27 @@ class SettingsController(QObject):
         ),
         notify=remoteBatteryChanged,
     )
+    # Windows 说「已配对 / 未连接」时为 true。QML 据此把「连接中 / 已连接」
+    # 改回「未连接」，不再拿桥接服务的重试状态冒充系统实连。
+    remoteOsLinkDisconnected = Property(
+        bool,
+        lambda self: self._aep_disconnected,
+        notify=remoteSelectionChanged,
+    )
+    remoteSignalStrength = Property(
+        int,
+        # The monitor now unboxes the AEP SignalStrength (a WinRT-boxed RSSI in
+        # dBm) and maps it to a real 0..100 percentage. When the platform truly
+        # reports no signal we return -1 so QML hides the gauge: showing a
+        # fabricated 80/25 from battery telemetry was mistaken for a live
+        # measurement and never changed with distance.
+        lambda self: (
+            self._remote_signal_strength
+            if self._remote_signal_strength is not None
+            else -1
+        ),
+        notify=remoteSignalChanged,
+    )
     buttonReceiverUsable = Property(
         bool,
         _button_receiver_usable,
@@ -6169,6 +7288,16 @@ class SettingsController(QObject):
     applicationUpdateReleaseNotes = Property(
         str,
         lambda self: self._application_update_release_notes,
+        notify=applicationUpdateChanged,
+    )
+    applicationUpdateReleaseImageUrl = Property(
+        str,
+        lambda self: self._application_update_release_image,
+        notify=applicationUpdateChanged,
+    )
+    applicationUpdateInstallerStarted = Property(
+        bool,
+        lambda self: self._application_update_installer_started,
         notify=applicationUpdateChanged,
     )
     applicationUpdateReleaseUrl = Property(
@@ -6584,6 +7713,7 @@ class SettingsController(QObject):
             self.desktopBehaviorChanged.emit()
             return
         self._launch_bridge_on_app_start = enabled
+        self._bridge_desired_running = enabled
         self.desktopBehaviorChanged.emit()
 
     @Slot(bool)
@@ -6802,6 +7932,7 @@ class SettingsController(QObject):
             time.monotonic() + _APPLICATION_EXIT_WAIT_TIMEOUT_SECONDS
         )
         self._application_exit_intent.set()
+        self._stop_advertisement_watcher()
         if self._get_input_capture_in_use():
             self._request_input_stop()
         if self._application_exit_poll_scheduled:
@@ -7697,6 +8828,8 @@ class SettingsController(QObject):
             )
             return
         self._has_explicit_launch_result = True
+        self._bridge_desired_running = True
+        self._bridge_stopped_by_user = False
         self._bridge_launch_started_at = time.monotonic()
         if self._bridge_launch_elapsed_seconds != 0:
             self._bridge_launch_elapsed_seconds = 0
@@ -7772,6 +8905,8 @@ class SettingsController(QObject):
             return
 
         self._bridge_recovery_running = True
+        self._bridge_desired_running = False
+        self._bridge_stopped_by_user = True
         self._set_bridge_restart_recommended(False)
         self._set_error_message("")
         self._set_bridge_launch_phase("stopping")
@@ -8118,6 +9253,31 @@ class SettingsController(QObject):
         lambda self: self._running_applications,
         notify=runningApplicationsChanged,
     )
+
+    switchApplications = Property(
+        list,
+        lambda self: self._switch_applications,
+        notify=switchApplicationsChanged,
+    )
+
+    @Slot(result="QVariantMap")
+    def refreshSwitchApplications(self) -> dict:
+        """Refresh the app-family list used by 「切换到指定应用」."""
+
+        try:
+            rows = switch_to_application_windows.list_switch_targets()
+        except Exception:  # noqa: BLE001 - enumeration is best effort
+            rows = []
+        enriched = []
+        for row in rows:
+            executable = str(row.get("executable", ""))
+            self._app_executable_cache[
+                str(row.get("process", "")).casefold()
+            ] = executable
+            enriched.append(dict(row, icon=self._icon_for(executable)))
+        self._switch_applications = enriched
+        self.switchApplicationsChanged.emit()
+        return {"ok": True, "id": "", "message": ""}
 
     def _busy_for_app_edit(self) -> None:
         if (self._mapping_auto_save_temporarily_blocked()
@@ -8702,7 +9862,7 @@ class SettingsController(QObject):
 
     @Slot(result=bool)
     def openAuthorPage(self) -> bool:
-        result = shell_targets.open_external_target(application_update.AUTHOR_URL)
+        result = shell_targets.open_external_target(application_update.FORK_REPOSITORY_URL)
         self._report_external_target(result, self._DEVICE_PAGE_INDEX)
         return result.outcome is shell_targets.ExternalTargetOutcome.OPENED
 
@@ -8790,34 +9950,25 @@ class SettingsController(QObject):
         )
 
     def _application_update_package_kind(self):
-        release = self._application_update_release
-        if release is not None:
-            if (
-                self._hid_helper_installed_distribution
-                and release.installer is not None
-            ):
-                return application_update.PackageKind.INSTALLER
-            if release.portable is not None:
-                return application_update.PackageKind.PORTABLE
-            if release.installer is not None:
-                return application_update.PackageKind.INSTALLER
-        return (
-            application_update.PackageKind.INSTALLER
-            if self._hid_helper_installed_distribution
-            else application_update.PackageKind.PORTABLE
-        )
+        # 只发布安装器：更新一律下载安装器并自动运行。
+        # package_for 仍会回退到旧发布里的便携包，那里保留手动解压的旧流程。
+        return application_update.PackageKind.INSTALLER
 
     def _set_application_update_release(self, release) -> None:
         self._application_update_release = release
         self._application_update_release_url = release.release_url
+        image_url, _notes = application_update.split_release_notes(release.notes)
+        self._application_update_release_image = image_url
         self._application_update_release_notes = (
-            release.notes or "暂无更新说明。"
+            application_update.render_release_notes_html(release.notes)
+            or "暂无更新说明。"
         )
         package = release.package_for(self._application_update_package_kind())
         self._application_update_package_name = package.name
         self._application_update_package_size = package.size
         self._application_update_download_received = 0
         self._application_update_download_path = ""
+        self._application_update_installer_started = False
 
     @Slot(result=bool)
     def checkForApplicationUpdate(self) -> bool:
@@ -8862,12 +10013,14 @@ class SettingsController(QObject):
         self._application_update_state = "checking"
         self._application_update_message = "正在检查 GitHub 更新…"
         self._application_update_release_notes = ""
+        self._application_update_release_image = ""
         self._application_update_release_url = application_update.RELEASES_PAGE_URL
         self._application_update_release = None
         self._application_update_package_name = ""
         self._application_update_package_size = 0
         self._application_update_download_received = 0
         self._application_update_download_path = ""
+        self._application_update_installer_started = False
         if not silent:
             self._set_error_message("")
             self._set_status_message(
@@ -8882,7 +10035,13 @@ class SettingsController(QObject):
                 ):
                     result = None
                 else:
-                    result = application_update.check_for_update(__version__)
+                    # 图片放到检查结果出来之后再单独下载，避免拖慢检查。
+                    result = application_update.check_for_update(
+                        __version__,
+                        cache_path=self._config_root
+                        / "update-cache"
+                        / "releases.json",
+                    )
                 payload = (True, result)
             except application_update.ApplicationUpdateError as exc:
                 payload = (False, exc)
@@ -8921,7 +10080,7 @@ class SettingsController(QObject):
     def _on_application_update_check_ready(self, payload: object) -> None:
         if self._application_update_result_discarded():
             return
-        succeeded, value = payload
+        succeeded, value, *extra = payload
         silent = self._application_update_check_silent
         self._application_update_check_silent = False
         self._application_update_check_busy = False
@@ -8956,13 +10115,11 @@ class SettingsController(QObject):
         ):
             self._application_update_available = True
             self._application_update_state = "available"
-            self._application_update_message = (
-                f"发现新版本 {result.release.version.text}。"
-            )
+            self._application_update_message = ""
         elif result.outcome is application_update.UpdateCheckOutcome.CURRENT:
             self._application_update_available = False
             self._application_update_state = "current"
-            self._application_update_message = "当前已是最新版本。"
+            self._application_update_message = ""
         else:
             self._application_update_available = False
             self._application_update_state = "local_newer"
@@ -8970,10 +10127,17 @@ class SettingsController(QObject):
                 "当前版本比 GitHub 上可下载的版本更新。"
             )
         if not silent:
-            self._set_status_message(
-                self._application_update_message, self._DEVICE_PAGE_INDEX
-            )
+            status_text = self._application_update_message
+            if not status_text:
+                if self._application_update_state == "available":
+                    status_text = (
+                        f"发现新版本 {result.release.version.text}。"
+                    )
+                elif self._application_update_state == "current":
+                    status_text = "当前已是最新版本。"
+            self._set_status_message(status_text, self._DEVICE_PAGE_INDEX)
         self.applicationUpdateChanged.emit()
+        self._start_application_update_image_fetch(result.release)
         if not self._application_update_operation_blocked():
             if silent:
                 self.applicationUpdateNotificationRequested.emit(
@@ -8981,6 +10145,41 @@ class SettingsController(QObject):
                 )
             else:
                 self.applicationUpdateDialogRequested.emit()
+
+    def _start_application_update_image_fetch(self, release) -> None:
+        """检查结果展示后再单独下载截图，不拖慢检查本身。"""
+        image_url, _notes = application_update.split_release_notes(release.notes)
+        if not image_url:
+            return
+
+        def run() -> None:
+            cached = application_update.fetch_release_image(
+                image_url,
+                self._config_root / "update-cache" / "release-images",
+            )
+            self._emit_background_result(
+                self._applicationUpdateImageReady,
+                (image_url, str(cached) if cached is not None else ""),
+            )
+
+        try:
+            self._start_background_task(run, "remote-mic-update-image")
+        except Exception:  # noqa: BLE001 - 图片只是装饰，失败就不显示
+            pass
+
+    def _on_application_update_image_ready(self, payload: object) -> None:
+        if self._application_update_result_discarded():
+            return
+        image_url, local_path = payload
+        if not local_path or self._application_update_release is None:
+            return
+        current_url, _notes = application_update.split_release_notes(
+            self._application_update_release.notes
+        )
+        if current_url != image_url:
+            return
+        self._application_update_release_image = Path(local_path).as_uri()
+        self.applicationUpdateChanged.emit()
 
     @Slot(result=bool)
     def downloadApplicationUpdate(self) -> bool:
@@ -9005,6 +10204,7 @@ class SettingsController(QObject):
         )
         self._application_update_download_received = 0
         self._application_update_download_path = ""
+        self._application_update_installer_started = False
         self._set_error_message("")
         self._set_status_message(
             self._application_update_message, self._DEVICE_PAGE_INDEX
@@ -9032,14 +10232,29 @@ class SettingsController(QObject):
                     cancel_event=cancel_event,
                     progress_callback=report_progress,
                 )
-                if not desktop:
-                    raise application_update.ApplicationUpdateError(
-                        "desktop_unavailable", "无法找到桌面，更新包保留在下载缓存中，请稍后重试。"
+                if package_kind is application_update.PackageKind.INSTALLER:
+                    # 安装器直接运行，安装结束后由后台线程删除安装包；
+                    # 启动失败时才退回桌面手动安装的旧方式。
+                    try:
+                        application_update.launch_installer(result.path)
+                    except application_update.ApplicationUpdateError as exc:
+                        if not desktop:
+                            raise
+                        result = application_update.save_update_to_desktop(
+                            result, Path(desktop), cancel_event=cancel_event
+                        )
+                        payload = (True, result, False, str(exc))
+                    else:
+                        payload = (True, result, True, "")
+                else:
+                    if not desktop:
+                        raise application_update.ApplicationUpdateError(
+                            "desktop_unavailable", "无法找到桌面，更新包保留在下载缓存中，请稍后重试。"
+                        )
+                    result = application_update.save_update_to_desktop(
+                        result, Path(desktop), cancel_event=cancel_event
                     )
-                result = application_update.save_update_to_desktop(
-                    result, Path(desktop), cancel_event=cancel_event
-                )
-                payload = (True, result)
+                    payload = (True, result, False, "")
             except application_update.ApplicationUpdateCancelled as exc:
                 payload = (False, exc)
             except application_update.ApplicationUpdateError as exc:
@@ -9088,7 +10303,9 @@ class SettingsController(QObject):
     def _on_application_update_download_ready(self, payload: object) -> None:
         if self._application_update_result_discarded():
             return
-        succeeded, value = payload
+        succeeded, value, *extra = payload
+        auto_installed = bool(extra[0]) if extra else False
+        launch_warning = str(extra[1]) if len(extra) > 1 else ""
         self._application_update_download_busy = False
         self._application_update_download_cancel_event = None
         if not succeeded:
@@ -9114,11 +10331,21 @@ class SettingsController(QObject):
         result = value
         self._application_update_available = False
         self._application_update_state = "downloaded"
+        self._application_update_installer_started = auto_installed
         self._application_update_download_received = (
             self._application_update_package_size
         )
         self._application_update_download_path = str(result.path)
-        if result.package_kind is application_update.PackageKind.INSTALLER:
+        if auto_installed:
+            self._application_update_message = (
+                "安装程序已启动，请按安装向导完成更新；安装包会在结束后自动删除。"
+            )
+        elif launch_warning:
+            self._application_update_message = (
+                "更新包已保存到桌面并通过校验，但自动运行安装程序失败"
+                f"（{launch_warning}）。请先完全退出MoteDeck，再手动运行安装器。"
+            )
+        elif result.package_kind is application_update.PackageKind.INSTALLER:
             self._application_update_message = (
                 "更新包已保存到桌面并通过校验。请先完全退出MoteDeck，再在文件夹中"
                 "手动运行安装器；程序不会自动安装。"
@@ -9130,7 +10357,9 @@ class SettingsController(QObject):
             )
         self._set_error_message("")
         self._set_status_message(
-            "更新包已保存到桌面并通过校验。", self._DEVICE_PAGE_INDEX
+            "安装程序已启动，结束后会自动删除安装包。"
+            if auto_installed else "更新包已保存到桌面并通过校验。",
+            self._DEVICE_PAGE_INDEX,
         )
         self.applicationUpdateChanged.emit()
 

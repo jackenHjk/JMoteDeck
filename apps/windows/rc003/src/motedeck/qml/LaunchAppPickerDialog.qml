@@ -12,18 +12,33 @@ SettingsDialog {
     id: root
     objectName: "launchAppPickerDialog"
     title: qsTr("选择应用程序")
-    titleNote: qsTr("选中后作为「启动应用」要打开的程序。")
+    titleNote: root.purpose === "switch"
+        ? qsTr("选中后作为「切换到指定应用」的目标；Office/WPS 按软件聚合，放映中的 PPT 会保持放映模式。")
+        : root.purpose === "close"
+            ? qsTr("选中后作为「关闭应用」要关闭的程序。")
+            : qsTr("选中后作为「启动应用」要打开的程序。")
     preferredWidth: 520
     closeButtonObjectName: "launchAppPickerCloseButton"
     standardButtons: Dialog.Ok | Dialog.Cancel
+    // launch：给「启动应用」挑程序；close：给「关闭应用」挑要关的程序；
+    // switch：给「切换到指定应用」挑按应用族聚合的运行中程序。
+    property string purpose: "launch"
     property string errorText: ""
     // 这一行已经选过的程序；打开时自动勾上。它只来自这一行的动作文本，
     // 这一行改成别的动作后文本被覆盖，勾选记忆也就没了。
     property string selectedProcess: ""
     property string chosen: ""
+    property string chosenHint: ""
+    property string chosenName: ""
     // Set when "OK" fails, so the dialog we re-open keeps showing why.
     property bool keepError: false
     signal applicationSelected(string process)
+    signal switchApplicationSelected(string process, string name, string hint)
+    function switchRows() {
+        return root.purpose === "switch"
+            ? SettingsController.switchApplications
+            : SettingsController.runningApplications
+    }
 
     function baseName(value) {
         const text = String(value || "").trim()
@@ -33,23 +48,37 @@ SettingsDialog {
         return parts[parts.length - 1]
     }
     function isChosen(process) {
-        return chosen === process
+        return chosen.length > 0 && chosen === process
     }
-    function choose(process) {
+    function choose(process, hint, name) {
         // 一次只能选一个：点已选中的行取消，点别的行直接替换。
-        chosen = chosen === process ? "" : process
+        if (chosen === process) {
+            chosen = ""
+            chosenHint = ""
+            chosenName = ""
+            return
+        }
+        chosen = process
+        chosenHint = String(hint || "")
+        chosenName = String(name || "")
     }
     function resetFromSelected() {
         chosen = ""
-        const wanted = baseName(selectedProcess).toLowerCase()
+        chosenHint = ""
+        chosenName = ""
+        const wanted = (root.purpose === "switch"
+            ? SettingsController.switchApplicationTarget(selectedProcess)
+            : baseName(selectedProcess)).toLowerCase()
         if (wanted.length === 0)
             return
-        const rows = SettingsController.runningApplications
+        const rows = root.switchRows()
         for (let i = 0; i < rows.length; ++i) {
             const process = String(rows[i].process || "")
             if (process.toLowerCase() !== wanted)
                 continue
             chosen = process
+            chosenHint = String(rows[i].hint || "")
+            chosenName = String(rows[i].name || "")
             return
         }
     }
@@ -60,7 +89,10 @@ SettingsDialog {
             return false
         }
         errorText = ""
-        root.applicationSelected(text)
+        if (root.purpose === "switch")
+            root.switchApplicationSelected(text, "", "")
+        else
+            root.applicationSelected(text)
         Qt.callLater(function() { root.close() })
         return true
     }
@@ -71,7 +103,10 @@ SettingsDialog {
         // 枚举窗口和抽图标是同步阻塞的（刚启动时首次调用最慢），放在弹窗
         // 显示之后再刷新，避免点了「启动应用」却迟迟看不到窗口。
         Qt.callLater(function() {
-            SettingsController.refreshMappingApplications()
+            if (root.purpose === "switch")
+                SettingsController.refreshSwitchApplications()
+            else
+                SettingsController.refreshMappingApplications()
             resetFromSelected()
         })
     }
@@ -82,7 +117,10 @@ SettingsDialog {
             Qt.callLater(function() { root.open() })
             return
         }
-        root.applicationSelected(chosen)
+        if (root.purpose === "switch")
+            root.switchApplicationSelected(chosen, chosenName, chosenHint)
+        else
+            root.applicationSelected(chosen)
     }
 
     contentItem: ColumnLayout {
@@ -128,7 +166,13 @@ SettingsDialog {
                 tokens: root.tokens
                 compactMinimumWidth: tokens.buttonWidth6Chars
                 text: qsTr("刷新列表")
-                onClicked: SettingsController.refreshMappingApplications()
+                onClicked: {
+                    if (root.purpose === "switch")
+                        SettingsController.refreshSwitchApplications()
+                    else
+                        SettingsController.refreshMappingApplications()
+                    resetFromSelected()
+                }
             }
         }
         ScrollView {
@@ -146,7 +190,7 @@ SettingsDialog {
                 width: runningList.availableWidth
                 spacing: 2
                 Repeater {
-                    model: SettingsController.runningApplications
+                    model: root.switchRows()
                     delegate: Rectangle {
                         id: runningRow
                         required property var modelData
@@ -169,7 +213,10 @@ SettingsDialog {
                         HoverHandler { id: runningRowHover }
                         MouseArea {
                             anchors.fill: parent
-                            onClicked: root.choose(runningRow.modelData.process)
+                            onClicked: root.choose(
+                                runningRow.modelData.process,
+                                String(runningRow.modelData.hint || ""),
+                                String(runningRow.modelData.name || ""))
                         }
                         RowLayout {
                             anchors.fill: parent
@@ -217,6 +264,9 @@ SettingsDialog {
                                     tokens: root.tokens
                                     kind: noteKind
                                     text: runningRow.modelData.process
+                                        + (root.purpose === "switch"
+                                            && String(runningRow.modelData.hint || "").length > 0
+                                            ? qsTr(" · 放映中") : "")
                                     elide: Text.ElideRight
                                 }
                             }

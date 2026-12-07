@@ -364,6 +364,9 @@ function Get-MoteDeckBuildInputFiles {
         # here contradicted the documented build contract and made a clean
         # source checkout impossible to build. Keep the fetch script and the
         # installer script required; only the compiled DLL is optional.
+        # Upstream 0.4.4 additionally gates CI with MOTEDECK_ALLOW_MISSING_WINUHID;
+        # the local contract keeps provenance optional while build-candidate.ps1
+        # still fails closed for a real unsigned release candidate.
         (Join-Path $MoteDeckRoot "src\motedeck\scripts\install-winuhid.ps1"),
         (Join-Path $MoteDeckRoot "requirements.txt"),
         (Join-Path $MoteDeckRoot "requirements-dev.txt"),
@@ -391,6 +394,17 @@ function Get-MoteDeckBuildInputFiles {
             throw "required build input not found: $path"
         }
         $files.Add((Get-Item -LiteralPath $path -ErrorAction Stop))
+    }
+
+    # WinUHid ships as source only (see fetch-winuhid.ps1), so CI cannot prepare
+    # it and the build degrades to SendInput (MoteDeck.spec treats the DLL as
+    # optional data). Local release builds still require it via
+    # build-candidate.ps1; the environment variable only unblocks CI.
+    $winUHidDll = Join-Path $MoteDeckRoot "build\third_party\winuhid\WinUHid.dll"
+    if (Test-Path -LiteralPath $winUHidDll -PathType Leaf -ErrorAction Stop) {
+        $files.Add((Get-Item -LiteralPath $winUHidDll -ErrorAction Stop))
+    } elseif ($env:MOTEDECK_ALLOW_MISSING_WINUHID -ne "1") {
+        throw "required build input not found: $winUHidDll"
     }
 
     $profilesRoot = Join-Path $RepoRoot "device-profiles"

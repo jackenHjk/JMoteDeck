@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from typing import Callable, Any
 from . import bridge_runtime_status
 
+# 开机时蓝牙栈还没就绪，电量监听会静默退出；后台按这个间隔补启动几次。
+_BATTERY_RETRY_DELAYS = (10, 20, 30, 60, 120)
+
 
 @dataclass(frozen=True)
 class RuntimeServices:
@@ -27,6 +30,7 @@ class RuntimeServices:
     release_inputs: Callable
     route_edge: Callable
     start_battery_monitor: Callable | None = None
+    trace_enabled: Callable[[], bool] | None = None
 
 
 class ChromecastRuntime:
@@ -36,6 +40,7 @@ class ChromecastRuntime:
         self.voice_host = None
         self.stopping = threading.Event()
         self._battery_monitor = None
+        self._battery_task = None
 
     async def stop(self):
         self.stopping.set()
@@ -43,6 +48,12 @@ class ChromecastRuntime:
             await asyncio.to_thread(self.voice_host.stop)
         if self.client is not None:
             await asyncio.to_thread(self.client.stop)
+
+    def request_retry_now(self) -> bool:
+        """Wake the receiver's backoff; False means a fresh bridge is needed."""
+        if self.stopping.is_set() or self.client is None:
+            return False
+        return self.client.request_retry_now()
 
     def cancel_input(self):
         if self.voice_host is not None:
@@ -55,6 +66,43 @@ class ChromecastRuntime:
             return
         self.services.route_edge(edge)
 
+    def on_reopen(self, ready):
+        # 接收进程在同一个提权上下文里自愈：断开时显示等待设备，
+        # 重新附着成功后恢复“已连接”，不需要用户手动重启服务。
+        if self.stopping.is_set():
+            return
+        if ready:
+            self.services.set_input_state(raw_input_state="chromecast_ready", hid_tap_state="ready")
+            self.services.publish_status(bridge_runtime_status.BridgeConnectionState.CONNECTED)
+        else:
+            self.services.set_input_state(raw_input_state="chromecast_reconnecting", hid_tap_state="starting")
+            self.services.publish_status(bridge_runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE)
+
+    async def _keep_battery_monitor(self):
+        """开机时连不上蓝牙会静默放弃电量，后台补启动几次。"""
+        start = self.services.start_battery_monitor
+        if start is None:
+            return
+        for delay in _BATTERY_RETRY_DELAYS:
+            if self.stopping.is_set():
+                return
+            await asyncio.sleep(delay)
+            if self.stopping.is_set():
+                return
+            monitor = self._battery_monitor
+            if monitor is not None and getattr(monitor, "ready", False):
+                return
+            try:
+                replacement = await start()
+            except Exception as exc:
+                self.services.logger.warning(
+                    "Chromecast battery monitor unavailable: error_type=%s",
+                    type(exc).__name__,
+                )
+                continue
+            if replacement is not None:
+                self._battery_monitor = replacement
+
     async def run(self) -> None:
         from .chromecast_client import Client, message
         self.services.set_input_state(raw_input_state="starting", hid_tap_state="starting",
@@ -63,7 +111,9 @@ class ChromecastRuntime:
         self.voice_host = self.services.create_voice_host()
         self.client = Client(self.services.selected_key(), mode="run", on_edge=self.on_edge,
                                   on_lost=self.cancel_input,
-                                  on_voice=self.voice_host.enqueue)
+                                  on_voice=self.voice_host.enqueue,
+                                  on_reopen=self.on_reopen,
+                                  trace_enabled=self.services.trace_enabled)
         self.voice_host.start(self.client)
         try:
             # Keyboard ownership is shared safety infrastructure, not the
@@ -81,6 +131,7 @@ class ChromecastRuntime:
                         "Chromecast battery monitor unavailable: error_type=%s",
                         type(exc).__name__,
                     )
+                self._battery_task = asyncio.create_task(self._keep_battery_monitor())
             while not self.stopping.is_set() and not self.client.finished.is_set():
                 await asyncio.sleep(.05)
             if self.client.finished.is_set() and not self.stopping.is_set():
@@ -103,6 +154,9 @@ class ChromecastRuntime:
             self.services.logger.info("Chromecast shutdown: stage=cancel_input state=begin")
             self.cancel_input()
             self.services.logger.info("Chromecast shutdown: stage=cancel_input state=done")
+            if self._battery_task is not None:
+                self._battery_task.cancel()
+                self._battery_task = None
             if self._battery_monitor is not None:
                 self._battery_monitor.stop()
                 self._battery_monitor = None

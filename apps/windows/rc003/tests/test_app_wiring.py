@@ -399,6 +399,9 @@ class _AppWiringTestCase(unittest.TestCase):
         # into ConnectionSupervisor instead - never the ambient, never-closed
         # default the old bare _build_app() call left behind.
         self.app, self._loop = _build_app_with_owned_loop(Path(self._tmp.name))
+        # 每个用例结束都取消手势计时器：慢机器上漏掉的重复计时器会在下一个
+        # 用例里触发一次按键注入，造成偶发的“多调用一次”失败。
+        self.addCleanup(self.app._button_gestures.reset)
         # Keyboard auto-repeat is a per-machine setting. Pin it so repeat
         # cadence assertions stay deterministic instead of host-dependent.
         self.app._keyboard_repeat_interval_seconds = 0.065
@@ -457,6 +460,11 @@ class _AppWiringTestCase(unittest.TestCase):
         self.app._voice_shortcut.timer_factory = (
             voice_hotkey_release_timer_factory
         )
+        # The voice repeat/guard are long-lived worker threads now. Park them
+        # so a hold left open by one test cannot inject keys into the next
+        # test's backend.
+        self.app._voice_shortcut._repeat_initial_delay = 3600.0
+        self.app._voice_shortcut._mute_poll_seconds = 3600.0
 
     def _use_recorded_repeat_timers(self):
         timers = []
@@ -474,7 +482,20 @@ class _AppWiringTestCase(unittest.TestCase):
         self.addCleanup(self.app._button_gestures.reset)
         return timers
 
+    def _clear_button_debounce(self, button_id):
+        """Simulate a human-paced gap between two deliberate presses."""
+
+        self.app._button_press_down_since.pop(button_id, None)
+        self.app._button_press_last_at.pop(button_id, None)
+        self.app._button_press_ignored_downs.pop(button_id, None)
+
     def tearDown(self):
+        # A hold left armed by a previous test can keep a real threading.Timer
+        # alive in the gesture dispatcher. Its callback targets the global
+        # win32_input sender, so when a later test patches that sender it can
+        # capture one extra click from a test that has already finished (the
+        # full suite showed this as 3 != 2). Cancel all gesture timers here.
+        self.app._button_gestures.reset()
         with self.app._button_action_lock:
             self.app._button_input_release_retry_stopping = True
             self.app._cancel_button_input_release_retry_locked(reset_delay=False)
@@ -482,6 +503,8 @@ class _AppWiringTestCase(unittest.TestCase):
             self.app._cancel_voice_hold_watchdog_locked()
             self.app._voice_shortcut.retry_stopping = True
             self.app._voice_shortcut.cancel_release_retry(reset_delay=False)
+            self.app._voice_shortcut._stop_hold_repeat_locked()
+            self.app._voice_shortcut._stop_mute_guard_locked()
         with self.app._voice_key_physicalizer_lifecycle_lock:
             self.app._voice_key_physicalizer_stopping = True
             self.app._cancel_voice_key_physicalizer_retry_locked()
@@ -2238,6 +2261,67 @@ class HostHotkeyFailureSuppressesMicOpenTests(_AppWiringTestCase):
         self.assertTrue(self.app._voice_shortcut.controller.active)
 
 
+class ButtonChatterFilterTests(_AppWiringTestCase):
+    """One physical press must inject one action even on a noisy link."""
+
+    def _bind_single_action(self):
+        self.app._bindings["bindings"]["down"] = key_mapping.ButtonAction(
+            key_mapping.ActionKind.QUICKER_URI,
+            uri=key_mapping.QUICKER_URI_PREFIX + "demo",
+        ).to_dict()
+
+    def test_burst_of_complete_press_cycles_injects_one_action(self):
+        self._bind_single_action()
+        with mock.patch.object(app_module.action_executor, "open_quicker_uri") as inject:
+            for _ in range(4):
+                self.app._on_button_event("down", True, event_source="hid_tap")
+                self.app._on_button_event("down", False, event_source="hid_tap")
+            inject.assert_called_once()
+
+            self._clear_button_debounce("down")
+            self.app._on_button_event("down", True, event_source="hid_tap")
+            self.app._on_button_event("down", False, event_source="hid_tap")
+            self.assertEqual(inject.call_count, 2)
+
+    def test_duplicate_down_without_up_does_not_add_an_action(self):
+        self._bind_single_action()
+        with mock.patch.object(app_module.action_executor, "open_quicker_uri") as inject:
+            for _ in range(3):
+                self.app._on_button_event("down", True, event_source="hid")
+            self.app._on_button_event("down", False, event_source="hid")
+            inject.assert_called_once()
+
+    def test_double_click_binding_keeps_a_faster_second_press(self):
+        self._bind_single_action()
+        self.app._bindings["secondary_bindings"] = {
+            "down": {"double_click": key_mapping.ButtonAction(
+                key_mapping.ActionKind.QUICKER_URI,
+            uri=key_mapping.QUICKER_URI_PREFIX + "demo",
+            ).to_dict()}
+        }
+        with mock.patch.object(app_module.action_executor, "open_quicker_uri") as inject:
+            self.app._on_button_event("down", True, event_source="hid_tap")
+            self.app._on_button_event("down", False, event_source="hid_tap")
+            self.app._button_press_last_at["down"] = (
+                time.monotonic() - 0.2
+            )
+            self.app._on_button_event("down", True, event_source="hid_tap")
+            self.app._on_button_event("down", False, event_source="hid_tap")
+            # The second press is inside the double-click window; it must reach
+            # the gesture recognizer and produce the double-click action.
+            inject.assert_called_once()
+
+    def test_weak_signal_throttle_covers_arrow_keys(self):
+        action = key_mapping.ButtonAction(key_mapping.ActionKind.ARROW_DOWN)
+        self.app._weak_signal_last_action.clear()
+        with mock.patch.object(
+            self.app, "_weak_signal_now", return_value=True
+        ), mock.patch.object(win32_input, "send_arrow_down") as inject:
+            self.app._apply_button_action(action)
+            self.app._apply_button_action(action)
+        inject.assert_called_once_with()
+
+
 class CorruptButtonBindingFailsClosedTests(_AppWiringTestCase):
     def test_unknown_or_malformed_binding_does_not_escape_raw_input_callback(self):
         for malformed in (
@@ -2285,6 +2369,7 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
                     # A timer already dispatched before cancellation is stale too.
                     stale_timer.callback()
                     self.assertEqual(tap.call_count, 4)
+                    self._clear_button_debounce(button)
                     self.app._on_button_event(button, True, event_source=source)
                     self.assertEqual(tap.call_count, 5)
                     self.assertEqual(timers[-1].delay, 0.350)
@@ -2385,6 +2470,7 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
                 "route_mapped_navigation_key", return_value=False,
             ):
                 self.app._bindings["bindings"][button] = key_mapping.ButtonAction(kind).to_dict()
+                self._clear_button_debounce(button)
                 self.app._on_button_event(button, True, event_source="hid_tap")
                 self.assertEqual(timers[-1].delay, 0.350)
                 tap.assert_called_once_with()
@@ -2499,6 +2585,34 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
             self.app._apply_button_action(key_mapping.ButtonAction(key_mapping.ActionKind.KEY_COMBO, keys=("up",)))
             route.assert_not_called()
             inject.assert_called_once_with(("up",))
+
+    def test_weak_signal_suppresses_burst_navigation_keys(self):
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.KEY_COMBO, keys=("pagedown",))
+        self.app._weak_signal_last_action.clear()
+        with mock.patch.object(
+            self.app, "_weak_signal_now", return_value=True
+        ), mock.patch.object(
+            app_module.element_navigation_control_windows,
+            "route_mapped_navigation_key", return_value=False,
+        ), mock.patch.object(win32_input, "send_key_combo_tap") as inject:
+            self.app._apply_button_action(action)
+            self.app._apply_button_action(action)
+        inject.assert_called_once_with(("pagedown",))
+
+    def test_strong_signal_keeps_rapid_navigation_keys(self):
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.KEY_COMBO, keys=("pagedown",))
+        self.app._weak_signal_last_action.clear()
+        with mock.patch.object(
+            self.app, "_weak_signal_now", return_value=False
+        ), mock.patch.object(
+            app_module.element_navigation_control_windows,
+            "route_mapped_navigation_key", return_value=False,
+        ), mock.patch.object(win32_input, "send_key_combo_tap") as inject:
+            self.app._apply_button_action(action)
+            self.app._apply_button_action(action)
+        self.assertEqual(inject.call_count, 2)
 
     def test_remote_page_key_controls_navigation_only_when_claimed(self):
         control = app_module.element_navigation_control_windows
@@ -2901,6 +3015,10 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
                 app_module, "open_configured_application", return_value=True
             )))
             effects.append(stack.enter_context(mock.patch.object(
+                app_module.input_focus_windows,
+                "request_focus_action",
+            )))
+            effects.append(stack.enter_context(mock.patch.object(
                 app_module.element_navigation_control_windows,
                 "toggle_element_navigation",
                 return_value=app_module.element_navigation_control_windows.ToggleResult(
@@ -2922,6 +3040,46 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
                                     "up", trigger, option
                                 ),
                             )
+                    elif settings_ui.is_close_application_choice_text(option):
+                        # 裸「关闭应用」只用来展开方式选择，必须先选好方式。
+                        for trigger in ("single_click", "double_click"):
+                            self.assertIn(
+                                "请先选择要关闭的应用程序",
+                                settings_ui.button_action_validation_message(
+                                    "up", trigger, option
+                                ),
+                            )
+                        continue
+                    elif settings_ui.is_switch_application_choice_text(option):
+                        # 裸「切换到指定应用」只用来打开选择器，必须先选程序。
+                        for trigger in ("single_click", "double_click"):
+                            self.assertIn(
+                                "请先选择要切换到的应用程序",
+                                settings_ui.button_action_validation_message(
+                                    "up", trigger, option
+                                ),
+                            )
+                        continue
+                    elif option == "组合动作":
+                        # 裸「组合动作」只用来打开编辑弹窗，必须先添加步骤。
+                        for trigger in ("single_click", "double_click"):
+                            self.assertIn(
+                                "请先编辑组合动作",
+                                settings_ui.button_action_validation_message(
+                                    "up", trigger, option
+                                ),
+                            )
+                        continue
+                    elif option == "录制鼠标路径":
+                        # 裸入口只用来打开录制弹窗，必须先录好步骤。
+                        for trigger in ("single_click", "double_click"):
+                            self.assertIn(
+                                "请先录制鼠标路径",
+                                settings_ui.button_action_validation_message(
+                                    "up", trigger, option
+                                ),
+                            )
+                        continue
                     else:
                         self.assertEqual(settings_ui.button_action_validation_message(
                             "up", "single_click", option
@@ -2940,6 +3098,51 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
                     before = sum(effect.call_count for effect in effects)
                     self.app._apply_button_action(action)
                     self.assertEqual(sum(effect.call_count for effect in effects), before + 1)
+
+    def test_switch_to_application_with_a_concrete_target_is_dispatched(self):
+        action = settings_ui.switch_application_text(
+            "POWERPNT.EXE", "Microsoft PowerPoint", key_mapping.SWITCH_HINT_SLIDESHOW
+        )
+        parsed = settings_ui._display_to_action(action)
+        with mock.patch.object(
+            app_module.switch_to_application_windows,
+            "switch_to_application",
+            return_value=True,
+        ) as switch:
+            self.app._apply_button_action(parsed)
+        switch.assert_called_once_with(parsed)
+
+    def test_focus_input_failure_shows_a_visible_hint(self):
+        recorder = mock.Mock()
+        self.app._voice_mode_toast = recorder
+        self.app._config["voice_cycle_toast_theme"] = config.VOICE_CYCLE_TOAST_DARK
+        self.app._show_focus_input_hint()
+        recorder.show.assert_called_once()
+        self.assertIn("记录点击位置", recorder.show.call_args[0][0])
+        # 用户把气泡主题设成「关闭」时也不再弹，尊重既有设置。
+        self.app._config["voice_cycle_toast_theme"] = config.VOICE_CYCLE_TOAST_OFF
+        self.app._show_focus_input_hint()
+        recorder.show.assert_called_once()
+
+    def test_focus_request_reports_failure_to_the_ui(self):
+        failures = []
+        done = threading.Event()
+
+        def on_failure():
+            failures.append(True)
+            done.set()
+
+        with mock.patch.object(
+            app_module.input_focus_windows,
+            "execute_focus_action",
+            return_value=False,
+        ):
+            app_module.input_focus_windows.request_focus_action(
+                key_mapping.ButtonAction(key_mapping.ActionKind.FOCUS_INPUT),
+                on_failure=on_failure,
+            )
+            self.assertTrue(done.wait(2.0))
+        self.assertEqual(len(failures), 1)
 
     def test_physical_mouse_hold_skips_click_without_recording_cleanup_debt(self):
         with mock.patch.object(
@@ -3826,6 +4029,7 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
             self.app._on_raw_physical_event(raw_down)
             self.app._on_direct_hid_report(1, direct_neutral)
             self.assertEqual(self.app._input_rearm_blocked_buttons, set())
+            self._clear_button_debounce("up")
             self.app._on_direct_hid_report(1, direct_down)
 
         self.assertEqual(press.call_args_list, [mock.call("up"), mock.call("up")])
@@ -4248,7 +4452,9 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
         with mock.patch.object(self.app._button_gestures, "press") as press, mock.patch.object(
             self.app._button_gestures, "release"
         ) as release:
-            for report in (down, down, neutral, down, neutral):
+            for index, report in enumerate((down, down, neutral, down, neutral)):
+                if index == 3:
+                    self._clear_button_debounce("tv")
                 tap._handle_ioctl_output(report)
         trace.close()
         self.assertEqual(press.call_args_list, [mock.call("tv"), mock.call("tv")])
@@ -4325,6 +4531,7 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
             with mock.patch.object(app_module.time, "monotonic", return_value=1000.0):
                 self.app._on_direct_hid_report(1, down_report)
             self.app._on_direct_hid_report(1, neutral_report)
+            self._clear_button_debounce("up")
             self.app._on_direct_hid_report(1, down_report)
 
         self.assertEqual(press.call_args_list, [mock.call("up"), mock.call("up")])
@@ -4790,6 +4997,7 @@ class VoiceMappingProductBoundaryTests(_AppWiringTestCase):
             self.assertEqual(self.app._voice_audio.sink.write_calls, [(100, -100)])
 
             # 模式2 的"关流"只是把本机麦克风的采集停掉，不会再发 MIC_CLOSE。
+            self._clear_button_debounce("power")
             self.app._on_button_event("power", True, event_source="hid_tap")
             self.assertEqual(self.app._ble_session.mic_close_calls, 0)
             self.app._on_button_event("power", False, event_source="hid_tap")
@@ -4923,6 +5131,7 @@ class VoiceMappingProductBoundaryTests(_AppWiringTestCase):
             # 模式2 从头到尾没有向遥控器要过流，所以这里也不会有"关流"。
 
             # The second tap ends the microphone latch but has its own pair.
+            self._clear_button_debounce("up")
             self.app._on_button_event("up", True, event_source="hid_tap")
             self.app._on_button_event("up", False, event_source="hid_tap")
 
@@ -5454,6 +5663,9 @@ class VoiceMappingProductBoundaryTests(_AppWiringTestCase):
         self.assertEqual(self.app._runtime_voice_mic_blocked, "")
 
     def test_ordinary_mic_same_source_next_press_is_not_suppressed(self):
+        # 全量套件高负载下，真实 threading.Timer 可能在两次按下之间补发
+        # 一次长按重复；这个用例只关心"两次按下都送到"，改用手动定时器。
+        self._use_recorded_repeat_timers()
         self.app._bindings["bindings"]["mic"] = key_mapping.ButtonAction(
             key_mapping.ActionKind.ARROW_UP
         ).to_dict()

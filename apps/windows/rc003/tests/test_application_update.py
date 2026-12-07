@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -129,6 +130,55 @@ def _api_opener(payload) -> MappingOpener:
             )
         }
     )
+
+
+class ReleaseListCacheTests(unittest.TestCase):
+    def test_conditional_request_reuses_the_cached_release_list(self):
+        payload, _ = _release_payload("1.0.45")
+        data = json.dumps([payload]).encode("utf-8")
+        first = FakeResponse(
+            data, application_update.RELEASES_API_URL, content_length=len(data)
+        )
+        first.headers["ETag"] = '"release-etag"'
+        with tempfile.TemporaryDirectory() as root:
+            cache = Path(root) / "update-cache" / "releases.json"
+            opener = MappingOpener({application_update.RELEASES_API_URL: first})
+            initial = application_update.check_for_update(
+                "1.0.44", opener=opener, cache_path=cache
+            )
+            self.assertTrue(cache.is_file())
+
+            not_modified = urllib.error.HTTPError(
+                application_update.RELEASES_API_URL, 304, "Not Modified", {}, None
+            )
+            second_opener = MappingOpener(
+                {application_update.RELEASES_API_URL: not_modified}
+            )
+            cached = application_update.check_for_update(
+                "1.0.44", opener=second_opener, cache_path=cache
+            )
+
+        self.assertEqual(cached.release.version, initial.release.version)
+        sent = {
+            name.lower(): value
+            for name, value in second_opener.calls[0][2].items()
+        }
+        self.assertEqual(sent.get("if-none-match"), '"release-etag"')
+
+    def test_rate_limit_message_mentions_the_reset_time(self):
+        reset = int(time.time()) + 3600
+        error = urllib.error.HTTPError(
+            application_update.RELEASES_API_URL,
+            403,
+            "Forbidden",
+            {"X-RateLimit-Reset": str(reset)},
+            None,
+        )
+        translated = application_update._translate_open_error(error)
+        self.assertEqual(translated.code, "rate_limited")
+        self.assertIn(
+            time.strftime("%H:%M", time.localtime(reset)), str(translated)
+        )
 
 
 class UpdateDeliveryTests(unittest.TestCase):
@@ -316,6 +366,20 @@ class UpdateCheckTests(unittest.TestCase):
         )
         self.assertEqual(result.release.version.text, "0.2.0-candidate.10")
         self.assertEqual(result.release.release_url.rsplit("/", 1)[-1], "v1-unrelated")
+
+    def test_installer_name_is_free_form_and_tag_supplies_the_version(self):
+        # 新版发布规则：安装包只要叫 MoteDeckSetup*.exe，版本以发布 Tag 为准，
+        # 不再要求文件名里带版本号，也不要求 SHA256SUMS.txt。
+        payload, _ = _release_payload(
+            "0.2.0-candidate.40", tag="v0.2.0-candidate.40"
+        )
+        payload["assets"] = [_asset("MoteDeckSetup.exe", b"installer", "v0.2.0-candidate.40")]
+        check = application_update.check_for_update(
+            "0.2.0-candidate.39", opener=_api_opener([payload])
+        )
+        self.assertEqual(check.release.version.text, "0.2.0-candidate.40")
+        self.assertEqual(check.release.installer.name, "MoteDeckSetup.exe")
+        self.assertIsNone(check.release.manifest)
 
     def test_reports_current_and_local_newer_without_downgrading(self):
         release, _ = _release_payload("0.2.0-candidate.10")
@@ -774,39 +838,46 @@ class PortableOnlyReleaseTests(unittest.TestCase):
         payload["assets"] = [package, _asset("SHA256SUMS.txt", manifest, payload["tag_name"])]
         return payload, data, manifest
 
-    def test_chinese_and_legacy_portable_downloads_work_without_installer(self):
+    def test_portable_only_release_without_installer_is_rejected(self):
+        # 产品只发布 MoteDeckSetup 安装包；只有便携包的旧发布不能当成更新。
         for chinese, bom in ((True, False), (True, True), (False, False)):
             with self.subTest(chinese=chinese, bom=bom):
-                payload, data, manifest = self._payload(chinese=chinese, bom=bom)
-                check = application_update.check_for_update(
-                    "0.2.0-candidate.30", opener=_api_opener([payload])
-                )
-                release = check.release
-                self.assertIsNone(release.installer)
-                self.assertEqual(check.outcome, application_update.UpdateCheckOutcome.UPDATE_AVAILABLE)
-                opener = MappingOpener({
-                    release.manifest.download_url: FakeResponse(manifest, release.manifest.download_url),
-                    release.portable.download_url: FakeResponse(data, release.portable.download_url),
-                })
-                with tempfile.TemporaryDirectory() as directory:
-                    result = application_update.download_update_package(
-                        release, "installer", Path(directory), opener=opener
+                payload, _data, _manifest = self._payload(chinese=chinese, bom=bom)
+                with self.assertRaises(
+                    application_update.ApplicationUpdateError
+                ) as caught:
+                    application_update.check_for_update(
+                        "0.2.0-candidate.30", opener=_api_opener([payload])
                     )
-                    self.assertEqual(result.package_kind, application_update.PackageKind.PORTABLE)
-                    self.assertEqual(result.path.name, payload["assets"][0]["name"])
-                    self.assertEqual(result.path.read_bytes(), data)
-                    self.assertEqual(list(Path(directory).iterdir()), [result.path])
+                self.assertEqual(caught.exception.code, "invalid_release")
 
-    def test_new_chinese_release_missing_manifest_blocks_fallback(self):
-        old, _ = _release_payload("0.2.0-candidate.30")
-        newest, _, _ = self._payload()
-        newest["assets"].pop()
-        with self.assertRaises(application_update.ApplicationUpdateError) as caught:
-            application_update.check_for_update("0.2.0-candidate.29", opener=_api_opener([old, newest]))
-        self.assertEqual(caught.exception.code, "invalid_release")
+    def test_installer_release_without_manifest_is_still_offered_and_downloadable(self):
+        newest, _ = _release_payload("0.2.0-candidate.31")
+        newest["assets"] = [
+            asset for asset in newest["assets"] if asset["name"] != "SHA256SUMS.txt"
+        ]
+        check = application_update.check_for_update(
+            "0.2.0-candidate.30", opener=_api_opener([newest])
+        )
+        release = check.release
+        self.assertIsNone(release.manifest)
+        self.assertIsNotNone(release.installer)
+        self.assertEqual(
+            check.outcome, application_update.UpdateCheckOutcome.UPDATE_AVAILABLE
+        )
+        opener = MappingOpener({
+            release.installer.download_url: FakeResponse(
+                b"installer", release.installer.download_url
+            ),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            result = application_update.download_update_package(
+                release, "installer", Path(directory), opener=opener
+            )
+            self.assertEqual(result.path.read_bytes(), b"installer")
 
     def test_manifest_cannot_include_an_unpublished_installer(self):
-        payload, _, manifest = self._payload()
+        payload, manifest = _release_payload("0.2.0-candidate.31")
         release = application_update._select_release(
             [payload], application_update.parse_application_version("0.2.0-candidate.30")
         )
@@ -1012,6 +1083,120 @@ class UpdateDownloadTests(unittest.TestCase):
                 )
 
         self.assertEqual(caught.exception.code, "invalid_manifest")
+
+
+class ReleaseNotesHtmlTests(unittest.TestCase):
+    def test_renders_headings_bullets_and_inline_markup(self):
+        raw = (
+            "# 0.4.0\n\n"
+            "- **关闭应用**：`WM_CLOSE`\n"
+            "- [发布页](https://example.com/release)\n"
+        )
+        html = application_update.render_release_notes_html(raw)
+        self.assertIn(
+            '<p style="margin:14px 0 5px 0; font-size:14px"><b>0.4.0</b></p>',
+            html,
+        )
+        self.assertIn("• <b>关闭应用</b>", html)
+        self.assertIn("Cascadia Mono", html)
+        self.assertIn(
+            '<a href="https://example.com/release">发布页</a>', html
+        )
+
+    def test_escapes_html_and_drops_the_release_image(self):
+        raw = (
+            "![截图](https://github.com/user-attachments/assets/x)\n\n"
+            "<script>alert(1)</script>"
+        )
+        html = application_update.render_release_notes_html(raw)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("![", html)
+        self.assertIn("&lt;script&gt;", html)
+
+
+class ReleaseImageDownloadTests(unittest.TestCase):
+    def test_downloads_github_image_once_and_reuses_the_cache(self):
+        image_url = "https://github.com/user-attachments/assets/preview"
+        data = b"\x89PNG\r\n\x1a\n" + b"image-body"
+        opener = MappingOpener({
+            image_url: FakeResponse(data, image_url, content_length=len(data)),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "images"
+            first = application_update.fetch_release_image(
+                image_url, cache, opener=opener
+            )
+            self.assertIsNotNone(first)
+            self.assertEqual(first.suffix, ".png")
+            self.assertEqual(first.read_bytes(), data)
+
+            second = application_update.fetch_release_image(
+                image_url, cache, opener=opener
+            )
+            self.assertEqual(second, first)
+
+        self.assertEqual(len(opener.calls), 1)
+
+    def test_rejects_a_response_that_is_not_an_image(self):
+        image_url = "https://github.com/user-attachments/assets/broken"
+        opener = MappingOpener({
+            image_url: FakeResponse(b"<html>login</html>", image_url),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            result = application_update.fetch_release_image(
+                image_url, Path(directory), opener=opener
+            )
+        self.assertIsNone(result)
+
+
+class ReleaseNotesImageTests(unittest.TestCase):
+    def test_markdown_and_html_images_are_split_out_of_the_notes(self):
+        markdown = (
+            "# 0.4.0\n\n"
+            "![界面预览](https://github.com/user-attachments/assets/abc123)\n\n"
+            "## 本版新增\n\n- **关闭应用**：按键可以直接关掉程序。"
+        )
+        image, notes = application_update.split_release_notes(markdown)
+        self.assertEqual(
+            image, "https://github.com/user-attachments/assets/abc123"
+        )
+        self.assertNotIn("![", notes)
+        self.assertIn("**本版新增**", notes)
+        self.assertIn("• **关闭应用**", notes)
+
+        html = '<p><img src="https://user-images.githubusercontent.com/1/a.png" /></p>\n说明'
+        image, notes = application_update.split_release_notes(html)
+        self.assertEqual(image, "https://user-images.githubusercontent.com/1/a.png")
+        self.assertEqual(notes, "说明")
+
+    def test_non_github_image_hosts_are_ignored(self):
+        image, notes = application_update.split_release_notes(
+            "![x](https://example.com/a.png)\n说明"
+        )
+        self.assertEqual(image, "")
+        self.assertIn("example.com", notes)
+
+    def test_notes_without_images_are_kept_verbatim(self):
+        self.assertEqual(
+            application_update.split_release_notes("  仅文字说明  "),
+            ("", "仅文字说明"),
+        )
+        self.assertEqual(application_update.split_release_notes(None), ("", ""))
+
+    def test_headings_are_demoted_and_list_indentation_is_flattened(self):
+        raw = (
+            "# MoteDeck 0.4.0\n\n"
+            "## 本版新增\n\n"
+            "  - **关闭应用**：说明文字。\n"
+            "    - 嵌套的一层。\n"
+        )
+        image, notes = application_update.split_release_notes(raw)
+        self.assertEqual(image, "")
+        self.assertEqual(
+            notes,
+            "**MoteDeck 0.4.0**\n\n**本版新增**\n\n"
+            "• **关闭应用**：说明文字。  \n• 嵌套的一层。",
+        )
 
 
 class UpdateCleanupTests(unittest.TestCase):

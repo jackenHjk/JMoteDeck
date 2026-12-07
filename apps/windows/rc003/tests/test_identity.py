@@ -65,5 +65,31 @@ class SelectSingleCandidateTests(unittest.TestCase):
         self.assertEqual(chosen.name, "MI RC")
 
 
+class SupportedProfileTests(unittest.TestCase):
+    def test_exact_supported_names_map_to_profiles(self):
+        self.assertEqual(identity.profile_for_name("Chromecast Remote"), identity.CHROMECAST_PROFILE)
+        self.assertEqual(
+            identity.profile_for_name("Xiaomi Bluetooth Remote 2 Pro"),
+            identity.RC003_PROFILE,
+        )
+        self.assertEqual(identity.profile_for_name("Xiaomi Bluetooth Remote 2"), identity.RC001_PROFILE)
+
+    def test_shared_mi_rc_name_is_not_used_to_guess_a_profile(self):
+        self.assertEqual(identity.profile_for_name("MI RC"), "")
+
+    def test_supported_selector_accepts_the_chromecast_voice_remote(self):
+        candidate = identity.RC003Candidate(
+            name="Chromecast Remote", hardware_match=False,
+            profile=identity.CHROMECAST_PROFILE,
+        )
+        self.assertIs(identity.select_supported_candidate([candidate]), candidate)
+
+    def test_supported_selector_still_fails_closed_without_a_profile(self):
+        with self.assertRaises(identity.NoCandidateFoundError):
+            identity.select_supported_candidate([
+                identity.RC003Candidate(name="AK992 5.0-1", hardware_match=False)
+            ])
+
+
 if __name__ == "__main__":
     unittest.main()

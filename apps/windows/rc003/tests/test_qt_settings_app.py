@@ -46,6 +46,7 @@ from motedeck import (
     interception_driver_install,
     key_detection_bridge,
     key_mapping,
+    mouse_macro,
     product_identity,
     qt_settings_app,
     remote_layout,
@@ -56,6 +57,18 @@ from motedeck import (
     windows_diagnostics,
     winuhid_driver_install,
 )
+
+
+def _cleanup_tempdir(tmpdir) -> None:
+    """Windows may recreate Caches while rmtree walks a temp directory."""
+    for attempt in range(4):
+        try:
+            tmpdir.cleanup()
+            return
+        except OSError:
+            if attempt == 3:
+                raise
+            time.sleep(0.05)
 
 
 def _has_pyside6() -> bool:
@@ -349,6 +362,30 @@ class ButtonMappingModelTests(unittest.TestCase):
 
         self.assertEqual(len(changes), 2)
 
+    def test_mouse_macro_same_name_with_new_steps_forces_resave(self):
+        model = self.Model()
+        changes = []
+        model.mappingEdited.connect(lambda: changes.append(True))
+        row = model.index_of("power")
+        first = mouse_macro.action_for_steps(
+            [{"kind": "move", "x": 100, "y": 100, "duration_ms": 16}], "签到点击"
+        )
+        text = settings_ui.mouse_macro_action_text(first)
+        model.setActionTextAt(row, text)
+
+        # 同名改步骤：文本完全不变，但注册表里的动作已经换掉。
+        second = mouse_macro.action_for_steps(
+            [{"kind": "move", "x": 300, "y": 200, "duration_ms": 16}], "签到点击"
+        )
+        settings_ui.register_mouse_macro_action(text, second)
+        model.setActionTextAt(row, text)
+
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(
+            settings_ui.mouse_macro_action_for_text(text).mouse_steps,
+            second.mouse_steps,
+        )
+
     def test_set_action_text_at_updates_the_mic_row(self):
         model = self.Model()
         row = model.index_of("mic")
@@ -565,7 +602,7 @@ class SettingsControllerTests(unittest.TestCase):
             logger.removeHandler(handler)
         qt_settings_app.logging_setup._configured = False
         self._env_patch.stop()
-        self._tmpdir.cleanup()
+        _cleanup_tempdir(self._tmpdir)
 
     def _new_controller(self, *args, **kwargs):
         controller = self.Controller(*args, **kwargs)
@@ -5588,7 +5625,7 @@ class SettingsControllerTests(unittest.TestCase):
         controller, _ = self._make_controller()
         cases = (
             (controller.openWebsite, qt_settings_app.application_update.WEBSITE_URL),
-            (controller.openAuthorPage, qt_settings_app.application_update.AUTHOR_URL),
+            (controller.openAuthorPage, qt_settings_app.application_update.FORK_REPOSITORY_URL),
         )
         opened = qt_settings_app.shell_targets.ExternalTargetOutcome.OPENED
         for slot, target in cases:
@@ -5820,7 +5857,7 @@ class SettingsControllerTests(unittest.TestCase):
             qt_settings_app.__version__,
         )
 
-    def test_manual_update_check_exposes_a_portable_download(self):
+    def test_manual_update_check_exposes_an_installer_download(self):
         controller, _ = self._make_controller()
         release = self._application_release()
         check_result = application_update.ApplicationUpdateCheck(
@@ -5841,15 +5878,18 @@ class SettingsControllerTests(unittest.TestCase):
             accepted = controller.checkForApplicationUpdate()
 
         self.assertTrue(accepted)
-        check.assert_called_once_with(qt_settings_app.__version__)
+        check.assert_called_once()
+        args, kwargs = check.call_args
+        self.assertEqual(args, (qt_settings_app.__version__,))
+        self.assertIn("update-cache", str(kwargs.get("cache_path", "")))
         self.assertEqual(controller.applicationUpdateState, "available")
         self.assertTrue(controller.applicationUpdateCanDownload)
         self.assertEqual(
             controller.applicationUpdateLatestVersion, release.version.text
         )
-        self.assertEqual(controller.applicationUpdatePackageKindText, "便携版 ZIP")
+        self.assertEqual(controller.applicationUpdatePackageKindText, "安装器")
         self.assertEqual(
-            controller.applicationUpdatePackageName, release.portable.name
+            controller.applicationUpdatePackageName, release.installer.name
         )
         self.assertIn("发现新版本", controller.statusMessage)
         self.assertEqual(dialog_requests, [True])
@@ -5877,7 +5917,10 @@ class SettingsControllerTests(unittest.TestCase):
             self.assertEqual(len(queued), 1)
             queued[0][0]()
 
-        check.assert_called_once_with(qt_settings_app.__version__)
+        check.assert_called_once_with(
+            qt_settings_app.__version__,
+            cache_path=mock.ANY,
+        )
         self.assertFalse(controller.applicationUpdateCheckBusy)
         self.assertEqual(controller.applicationUpdateState, "available")
 
@@ -5930,7 +5973,7 @@ class SettingsControllerTests(unittest.TestCase):
             application_update.RELEASES_PAGE_URL,
         )
 
-    def test_verified_portable_download_transitions_to_open_folder_state(self):
+    def test_verified_installer_download_runs_installer_and_keeps_no_desktop_copy(self):
         controller, _ = self._make_controller()
         release = self._application_release()
         check_result = application_update.ApplicationUpdateCheck(
@@ -5947,12 +5990,12 @@ class SettingsControllerTests(unittest.TestCase):
 
         def fake_download(selected_release, package_kind, destination, **kwargs):
             self.assertIs(selected_release, release)
-            self.assertIs(package_kind, application_update.PackageKind.PORTABLE)
-            path = Path(destination) / release.portable.name
+            self.assertIs(package_kind, application_update.PackageKind.INSTALLER)
+            path = Path(destination) / release.installer.name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"verified fixture")
             kwargs["progress_callback"](
-                release.portable.size, release.portable.size
+                release.installer.size, release.installer.size
             )
             return application_update.ApplicationUpdateDownload(
                 release, package_kind, path, False
@@ -5965,15 +6008,26 @@ class SettingsControllerTests(unittest.TestCase):
             qt_settings_app.application_update,
             "download_update_package",
             side_effect=fake_download,
-        ) as download:
+        ) as download, mock.patch.object(
+            qt_settings_app.application_update,
+            "launch_installer",
+        ) as launch, mock.patch.object(
+            qt_settings_app.application_update,
+            "save_update_to_desktop",
+        ) as save_to_desktop:
             self.assertTrue(controller.downloadApplicationUpdate())
 
         self.assertEqual(controller.applicationUpdateState, "downloaded")
         self.assertFalse(controller.applicationUpdateCanDownload)
         self.assertEqual(controller.applicationUpdateDownloadProgress, 1.0)
         self.assertTrue(Path(controller.applicationUpdateDownloadedPath).is_file())
-        self.assertEqual(Path(controller.applicationUpdateDownloadedPath).parent, self._desktop)
-        self.assertIn("不会覆盖现有目录", controller.applicationUpdateMessage)
+        self.assertNotEqual(
+            Path(controller.applicationUpdateDownloadedPath).parent, self._desktop
+        )
+        self.assertTrue(controller.applicationUpdateInstallerStarted)
+        launch.assert_called_once()
+        save_to_desktop.assert_not_called()
+        self.assertIn("安装程序已启动", controller.applicationUpdateMessage)
         cleanup.assert_called_once_with(
             controller._config_root / "updates",
             release.version,
@@ -6004,6 +6058,116 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(controller.applicationUpdatePackageKindText, "安装器")
         self.assertEqual(
             controller.applicationUpdatePackageName, release.installer.name
+        )
+
+    def test_installer_download_runs_it_and_skips_the_desktop_copy(self):
+        with mock.patch.object(
+            qt_settings_app.hid_elevation_windows,
+            "is_installed_distribution",
+            return_value=True,
+        ):
+            controller, _ = self._make_controller()
+        release = self._application_release()
+        controller._set_application_update_release(release)
+        controller._application_update_available = True
+        controller._application_update_state = "available"
+
+        def fake_download(selected_release, package_kind, destination, **_kwargs):
+            path = Path(destination) / release.installer.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"verified fixture")
+            return application_update.ApplicationUpdateDownload(
+                selected_release, package_kind, path, False
+            )
+
+        with mock.patch.object(
+            qt_settings_app.application_update,
+            "download_update_package",
+            side_effect=fake_download,
+        ), mock.patch.object(
+            qt_settings_app.application_update, "launch_installer"
+        ) as launch, mock.patch.object(
+            qt_settings_app.application_update, "save_update_to_desktop"
+        ) as save_to_desktop:
+            self.assertTrue(controller.downloadApplicationUpdate())
+
+        launch.assert_called_once()
+        save_to_desktop.assert_not_called()
+        self.assertEqual(controller.applicationUpdateState, "downloaded")
+        self.assertTrue(controller.applicationUpdateInstallerStarted)
+        self.assertIn("安装程序已启动", controller.applicationUpdateMessage)
+        self.assertIn("自动删除", controller.applicationUpdateMessage)
+
+    def test_installer_launch_failure_falls_back_to_the_desktop(self):
+        with mock.patch.object(
+            qt_settings_app.hid_elevation_windows,
+            "is_installed_distribution",
+            return_value=True,
+        ):
+            controller, _ = self._make_controller()
+        release = self._application_release()
+        controller._set_application_update_release(release)
+        controller._application_update_available = True
+        controller._application_update_state = "available"
+
+        def fake_download(selected_release, package_kind, destination, **_kwargs):
+            path = Path(destination) / release.installer.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"verified fixture")
+            return application_update.ApplicationUpdateDownload(
+                selected_release, package_kind, path, False
+            )
+
+        def fake_save(download, desktop_directory, **_kwargs):
+            target = Path(desktop_directory) / download.path.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(download.path.read_bytes())
+            return application_update.ApplicationUpdateDownload(
+                download.release, download.package_kind, target, False
+            )
+
+        with mock.patch.object(
+            qt_settings_app.application_update,
+            "download_update_package",
+            side_effect=fake_download,
+        ), mock.patch.object(
+            qt_settings_app.application_update,
+            "launch_installer",
+            side_effect=application_update.ApplicationUpdateError(
+                "installer_launch_failed", "无法启动安装程序，更新包已保留。"
+            ),
+        ), mock.patch.object(
+            qt_settings_app.application_update,
+            "save_update_to_desktop",
+            side_effect=fake_save,
+        ):
+            self.assertTrue(controller.downloadApplicationUpdate())
+
+        self.assertFalse(controller.applicationUpdateInstallerStarted)
+        self.assertIn("自动运行安装程序失败", controller.applicationUpdateMessage)
+        self.assertTrue(Path(controller.applicationUpdateDownloadedPath).is_file())
+
+    def test_release_notes_image_is_exposed_separately_from_markdown(self):
+        from dataclasses import replace
+
+        controller, _ = self._make_controller()
+        release = replace(
+            self._application_release(),
+            notes=(
+                "![界面](https://github.com/user-attachments/assets/preview)\n\n"
+                "# 0.2.0\n\n- **关闭应用**：按键可以直接关掉程序。"
+            ),
+        )
+        controller._set_application_update_release(release)
+
+        self.assertEqual(
+            controller.applicationUpdateReleaseImageUrl,
+            "https://github.com/user-attachments/assets/preview",
+        )
+        self.assertNotIn("![", controller.applicationUpdateReleaseNotes)
+        self.assertIn("<b>0.2.0</b>", controller.applicationUpdateReleaseNotes)
+        self.assertIn(
+            "• <b>关闭应用</b>", controller.applicationUpdateReleaseNotes
         )
 
     def test_download_cancel_is_retryable_and_duplicate_clicks_are_blocked(self):
@@ -6542,7 +6706,7 @@ class DiagnosticsControllerTests(unittest.TestCase):
         qt_settings_app._vb_cable_test_active_event.clear()
         qt_settings_app._driver_action_active_event.clear()
         self._env_patch.stop()
-        self._tmpdir.cleanup()
+        _cleanup_tempdir(self._tmpdir)
 
     def _make_settings_controller(self):
         model = self.Model()
@@ -7601,7 +7765,7 @@ class RunSettingsWindowShutdownCoverageTests(unittest.TestCase):
             logger.removeHandler(handler)
         qt_settings_app.logging_setup._configured = False
         self._env_patch.stop()
-        self._tmpdir.cleanup()
+        _cleanup_tempdir(self._tmpdir)
 
     def _fake_classes(self, *, load_side_effect=None, root_objects=None, exec_return=0):
         real_classes = qt_settings_app._load_qt_classes()
@@ -8272,10 +8436,14 @@ usage_link = find_child(window, "deviceUsageLink")
 log_button = find_child(window, "deviceOpenLogButton")
 location_link = find_child(window, "deviceLogLocationLink")
 assert all(item is not None for item in (update_button, log_button, usage_link, location_link))
-# The repair button is permanently visible on the Bluetooth tile; drive the
-# tile into its problem state so the focus chain and geometry are exercised.
+# The repair button only appears when automation is blocked; drive the tile
+# into that state so the focus chain and geometry are exercised.
 controller._set_bluetooth_state(needed=True, busy=False,
                                status="连接状态反复切换，正在修复配对")
+_key = controller.activeRemoteKey
+if _key:
+    controller._autofix_state.setdefault("devices", {}).setdefault(_key, {})[
+        "consecutive_failures"] = 8
 render(window, app, 3)
 assert update_button.property("visible")
 usage_link.forceActiveFocus(Qt.TabFocusReason)
@@ -8437,7 +8605,7 @@ controller._application_update_startup_attempted = False
 controller._background_task_runner = lambda target, _name: target()
 m.APPLICATION_UPDATE_CHECK_ENABLED = True
 u.claim_daily_update_check = lambda _cache: True
-u.check_for_update = lambda _version: u.ApplicationUpdateCheck(
+u.check_for_update = lambda _version, **_kwargs: u.ApplicationUpdateCheck(
     u.UpdateCheckOutcome.UPDATE_AVAILABLE, u.parse_application_version(m.__version__), release)
 notices = []
 controller.applicationUpdateNotificationRequested.connect(notices.append)
@@ -8522,7 +8690,7 @@ controller._application_update_download_busy = False
 controller._application_update_download_received = (
     controller._application_update_package_size
 )
-controller._application_update_message = "便携版已下载并通过校验。"
+controller._application_update_message = "更新包已下载并通过校验。"
 controller.applicationUpdateChanged.emit()
 render(window, app, 6)
 downloaded = {
@@ -10080,7 +10248,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
 
     def test_main_window_owns_the_single_live_bridge_refresh_timer(self):
         self.assertIn('objectName: "bridgeStatusRefreshTimer"', self.main_qml)
-        self.assertIn("? 500 : 600", self.main_qml)
+        self.assertIn("? 500 : 1500", self.main_qml)
         self.assertIn("running: true", self.main_qml)
         self.assertIn("onTriggered: {", self.main_qml)
         self.assertIn(
@@ -10100,6 +10268,40 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         for page_text in (self.device_qml, self.buttons_qml, self.voice_qml):
             self.assertNotIn("refreshBridgeState()", page_text)
 
+    def test_page_titles_and_user_list_expose_the_new_user_controls(self):
+        # 按键/语音页标题显示当前配置方案所属用户。
+        self.assertIn("mappingUserBadge", self.buttons_qml)
+        self.assertIn("voiceUserBadge", self.voice_qml)
+        self.assertIn("SettingsController.activeRemoteUserName", self.buttons_qml)
+        self.assertIn("SettingsController.activeRemoteUserName", self.voice_qml)
+        # 用户列表的「重新读取」按钮必须走二次确认，再保存当前配置。
+        qml_dir = Path(qt_settings_app.__file__).resolve().parent / "qml"
+        users_qml = (qml_dir / "UsersPage.qml").read_text(encoding="utf-8")
+        self.assertIn("recaptureRemoteUserButton", users_qml)
+        self.assertIn("recaptureUserConfirmDialog", users_qml)
+        self.assertIn("Dialog.Ok | Dialog.Cancel", users_qml)
+        self.assertIn(
+            "SettingsController.recaptureRemoteUserSettings", users_qml)
+        # 按键 / 语音配置的一次性备份、导入统一收归用户列表；跨用户导入必确认。
+        for needle in (
+            "exportRemoteUserButton",
+            "importRemoteUserButton",
+            "exportUserConfigurationDialog",
+            "importUserConfigurationDialog",
+            "userImportConfirmDialog",
+            "SettingsController.exportUserConfiguration(",
+            "SettingsController.probeUserConfiguration(",
+            "SettingsController.importUserConfiguration(",
+        ):
+            self.assertIn(needle, users_qml)
+        # 系统明确未连接时不再显示「连接中」。
+        self.assertIn("remoteOsLinkDisconnected", self.device_qml)
+        # 连接且可用后的托盘气泡，3 秒自动消失。
+        self.assertIn(
+            "onRemoteConnectedNotificationRequested", self.main_qml)
+        self.assertIn(", 3000)", self.main_qml)
+        self.assertIn("lastMessageKind", self.main_qml)
+
     def test_duplicate_launch_restore_runs_through_the_qt_window(self):
         self.assertIn(
             "function onWindowRestoreRequested() { window.restoreWindow() }",
@@ -10117,7 +10319,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         for inset in ("leftInset", "rightInset", "topInset", "bottomInset"):
             self.assertIn(f"{inset}: 0", self.nav_button_qml)
         self.assertIn('objectName: root.objectName + "_background"', self.nav_button_qml)
-        self.assertEqual(self.main_qml.count("onPressed: window.requestPage("), 3)
+        self.assertEqual(self.main_qml.count("onPressed: window.requestPage("), 4)
         self.assertNotIn("onPressed: tabBar.currentIndex =", self.main_qml)
         self.assertNotIn("onClicked: tabBar.currentIndex =", self.main_qml)
 
@@ -10256,7 +10458,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertNotIn("startupUpdateTimer", self.main_qml)
         self.assertNotIn("checkForApplicationUpdateOnStartup()", self.main_qml)
         self.assertIn('objectName: "applicationUpdateDialog"', self.main_qml)
-        self.assertIn("textFormat: TextEdit.PlainText", self.main_qml)
+        self.assertIn("textFormat: TextEdit.RichText", self.main_qml)
         self.assertIn('qsTr("下载更新")', self.main_qml)
         self.assertIn('qsTr("打开桌面")', self.main_qml)
         self.assertIn(
@@ -10801,7 +11003,9 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
         self.assertIn("minimumHeight: 660", self.main_qml)
         self.assertIn("property int windowFrameGap: 0", self.tokens_qml)
         self.assertIn("property int windowClientRadius: 8", self.tokens_qml)
-        self.assertNotIn("import QtQuick.Effects", self.main_qml)
+        # QtQuick.Effects 只给更新弹窗的截图做圆角遮罩，不用于窗口阴影。
+        self.assertEqual(self.main_qml.count("import QtQuick.Effects"), 1)
+        self.assertEqual(self.main_qml.count("MultiEffect"), 1)
         self.assertNotIn("clientShellShadow", self.main_qml)
         self.assertNotIn("windowShadow", self.tokens_qml)
 
@@ -10968,15 +11172,19 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
             "updateVoiceProfileButton",
             "renameVoiceProfileButton",
             "copyVoiceProfileButton",
-            "exportVoiceProfileButton",
             "deleteVoiceProfileButton",
             "saveVoiceProfileButton",
-            "exportAllVoiceProfilesButton",
-            "importVoiceProfileButton",
             "voiceProfileNameDialog",
             "voiceProfileDeleteDialog",
         ):
             self.assertIn(f'objectName: "{object_name}"', self.voice_qml)
+        # 导入 / 导出入口已经统一搬到用户页，语音页不再重复一套。
+        for object_name in (
+            "exportVoiceProfileButton",
+            "exportAllVoiceProfilesButton",
+            "importVoiceProfileButton",
+        ):
+            self.assertNotIn(f'objectName: "{object_name}"', self.voice_qml)
         self.assertIn("voiceProfileManagerDialog.open()", self.voice_qml)
         # The profile cards live in the manager dialog, not inline on the page.
         inline_section = self.voice_qml.split('objectName: "voiceProfileSection"')[1]
@@ -11013,8 +11221,8 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
         self.assertIn('text: qsTr("恢复默认")', self.buttons_qml)
         self.assertIn("SettingsController.restoreMappingDefaults()", self.buttons_qml)
         self.assertIn("并立即自动保存", self.buttons_qml)
-        # 工具栏右侧的导入 / 导出入口复用一个弹窗，只处理当前这一份布局。
-        self.assertIn('objectName: "mappingBundleButton"', self.buttons_qml)
+        # 导入 / 导出入口已统一到用户页；按键页不再重复一个工具栏按钮。
+        self.assertNotIn('objectName: "mappingBundleButton"', self.buttons_qml)
         self.assertIn('objectName: "mappingBundleDialog"', self.buttons_qml)
         self.assertIn("SettingsController.exportMappingTarget(", self.buttons_qml)
         self.assertIn("SettingsController.importMappingTarget(", self.buttons_qml)
@@ -11330,7 +11538,9 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
-                    timeout=60,
+                    # 全量套件下多个 Qt 离屏探针会并发争用 CPU；沿用其他
+                    # QML 探针的 180 秒上限，避免慢机器偶发超时误报。
+                    timeout=180,
                 )
 
                 self.assertEqual(
@@ -11358,7 +11568,7 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                 self.assertLessEqual(dialog["bottom"], height + 0.5)
                 self.assertEqual(available["title"], "发现新版本")
                 self.assertIn("0.2.0-candidate.16", available["version"])
-                self.assertIn("便携版 ZIP", available["package"])
+                self.assertIn("安装器", available["package"])
                 self.assertTrue(available["notes"]["visible"])
                 self.assertTrue(available["close"]["visible"])
                 self.assertTrue(available["release"]["visible"])
@@ -11666,7 +11876,8 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    # Offscreen 渲染在慢机器上实测可达 61 秒，60 秒会误报。
+                    timeout=180,
                 )
                 self.assertEqual(
                     result.returncode,
@@ -12604,7 +12815,8 @@ class ButtonsPageDirectAutoSaveIntegrationTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                # 这个探针要真实渲染并跑两轮按键录入，慢机器上超过 60 秒。
+                timeout=180,
             )
             self.assertEqual(
                 result.returncode,
@@ -12998,6 +13210,32 @@ if editor_screenshot:
     _render(window, app, 2)
     assert window.grabWindow().save(editor_screenshot)
 
+# 面板展开时卡片板会禁用，先收起再点手势格，模拟真实的「点格进编辑」。
+QMetaObject.invokeMethod(editor, "close", Qt.DirectConnection)
+QTest.qWait(450)
+_render(window, app, 5)
+
+# 直接点卡片上的「双击」格，编辑面板必须落在该手势；再点回单击，
+# 保证后面的错误提示用例仍按单击口径检查。
+power_double_cell = _find(window, "mappingDoubleCell_power")
+assert power_double_cell is not None and power_double_cell.property("visible")
+double_point = power_double_cell.mapToScene(QPointF(
+    power_double_cell.property("width") / 2.0,
+    power_double_cell.property("height") / 2.0)).toPoint()
+QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, double_point)
+_render(window, app, 5)
+trigger_after_double_cell = str(editor.property("activeTrigger"))
+QMetaObject.invokeMethod(editor, "close", Qt.DirectConnection)
+QTest.qWait(450)
+_render(window, app, 5)
+power_single_cell = _find(window, "mappingSingleCell_power")
+single_point = power_single_cell.mapToScene(QPointF(
+    power_single_cell.property("width") / 2.0,
+    power_single_cell.property("height") / 2.0)).toPoint()
+QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, single_point)
+_render(window, app, 5)
+trigger_after_single_cell = str(editor.property("activeTrigger"))
+
 QTest.mouseMove(window, QPoint(2, 2))
 # 面板里已经没有下拉框：直接改草稿字段再保存，验证错误提示。
 editor.setProperty("primaryText", "not_a_key")
@@ -13030,6 +13268,8 @@ results_out = {
     "card_count": sum(bool(item.property("visible")) for item in cards.values()),
     "selected_after_power_click": controller.property("selectedButtonId"),
     "editor_visible": bool(editor.property("visible")),
+    "trigger_after_double_cell": trigger_after_double_cell,
+    "trigger_after_single_cell": trigger_after_single_cell,
     "editor_error": {
         "dialog": {
             "x": float(editor.property("x")),
@@ -13132,6 +13372,11 @@ class ButtonsPageMappingCardTests(unittest.TestCase):
             "a real QTest click on the Power card did not select Power",
         )
         self.assertTrue(data["editor_visible"])
+
+    def test_clicking_double_gesture_cell_opens_that_trigger(self):
+        data = self._run_probe(880, 660)
+        self.assertEqual(data["trigger_after_double_cell"], "double_click", data)
+        self.assertEqual(data["trigger_after_single_cell"], "single_click", data)
 
     def test_editor_error_fits_above_buttons_in_the_minimum_window(self):
         for style in ("Basic", "FluentWinUI3"):

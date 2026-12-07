@@ -90,6 +90,11 @@ jobs:
     defaults:
       run:
         working-directory: apps/windows/motedeck
+    env:
+      # WinUHid 只有源码、没有可下载的预编译包，CI 上无法准备；产物退化为
+      # SendInput（MoteDeck.spec 把该 DLL 当作可选数据）。本机正式发版仍由
+      # build-candidate.ps1 强制要求它存在。
+      MOTEDECK_ALLOW_MISSING_WINUHID: "1"
     steps:
       # actions/checkout v7
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -137,14 +142,10 @@ jobs:
           python -m pip install -r requirements-dev.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Generate shared Windows application icon
-        shell: pwsh
-        run: |
-          python build/generate-app-icon.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       # Fetch every ignored-but-required frozen input before taking the
       # fingerprint that the compile/test/build/package chain must preserve.
+      # WinUHid is the one input CI cannot prepare (source-only, needs WDK); it
+      # is skipped explicitly below and the fingerprint treats it as optional.
       - name: Fetch and verify VB-CABLE driver pack
         shell: pwsh
         run: |
@@ -161,6 +162,15 @@ jobs:
         shell: pwsh
         run: |
           ./build/fetch-interception.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # WinUHid ships as source only; this step logs the explicit degradation
+      # instead of failing, and MOTEDECK_ALLOW_MISSING_WINUHID keeps the build
+      # input fingerprint (and therefore the candidate build) working without it.
+      - name: Prepare optional WinUHid driver package
+        shell: pwsh
+        run: |
+          ./build/fetch-winuhid.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Capture checked build inputs

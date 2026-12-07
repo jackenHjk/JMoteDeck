@@ -10,6 +10,8 @@ module adds a second, passive observation channel:
 - it keeps the live connection state of the remotes saved in
   ``config.json``'s ``remote_selection`` (the "history" this installation has
   used before), publishing it to a small JSON file for the settings window;
+  the AEP ``SignalStrength`` is a WinRT-boxed RSSI in dBm, unboxed and mapped
+  to a 0..100 display percentage;
 - it invokes ``on_selected_changed`` when the *selected* remote transitions,
   so the bridge can wake its retry backoff immediately instead of waiting for
   the next scheduled attempt, and can request a reconnect if the OS reports
@@ -43,11 +45,16 @@ _SCOPED_STATUS_FILENAME_TEMPLATE = "remote-connection-status-{scope}.json"
 SCHEMA_VERSION = 1
 CONTAINER_PROPERTY = "System.Devices.Aep.ContainerId"
 CONNECTED_PROPERTY = "System.Devices.Aep.IsConnected"
+# Some Win10 Bluetooth stacks (notably BARROT) never populate the AEP flag for
+# a paired HID remote; the classic device interface property is the fallback.
+DEVICE_CONNECTED_PROPERTY = "System.Devices.Connected"
 PRESENT_PROPERTY = "System.Devices.Aep.IsPresent"
+SIGNAL_PROPERTY = "System.Devices.Aep.SignalStrength"
+CONNECTED_AT_KEY = "connected_at"
 # Win10 Bluetooth stacks can stall a native enumeration for many seconds.
 # Poll a little less often and bound every WinRT call (see _read_paired_states)
 # so a wedged radio never leaves a thread stuck while the bridge restarts.
-DEFAULT_POLL_SECONDS = 6.0
+DEFAULT_POLL_SECONDS = 2.0
 _WINRT_POLL_TIMEOUT_SECONDS = 6.0
 DEFAULT_MAX_AGE_SECONDS = 30.0
 _MAX_DEVICES = 128
@@ -97,13 +104,37 @@ def status_path(
     return Path(config_root) / filename
 
 
-def tristate_bool(value: object) -> Optional[bool]:
-    """Read a property that may be bool, 0/1 or a boxed string.
+def _unbox_int(value: object) -> Optional[int]:
+    """Return the int behind a WinRT boxed value, or a plain int unchanged.
 
-    ``None`` means "the platform did not report this property". Callers must
-    keep that distinct from ``False``: an unavailable property is not evidence
-    that the remote disconnected.
+    ``DeviceInformation.properties`` is an ``IMap<String, Object>``; pywinrt
+    hands back every scalar as a boxed ``_winrt.Object``. ``int(boxed)`` raises
+    ``TypeError``, which is why the AEP signal used to be discarded as "not
+    reported". ``unbox_int32`` is type-strict (a boxed bool is rejected), so a
+    single attempt is enough. Import stays lazy to keep this module importable
+    without the optional winrt packages.
     """
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    try:
+        from winrt.system import unbox_int32
+    except ImportError:
+        return None
+    try:
+        return int(unbox_int32(value))
+    except (OSError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _unbox_bool(value: object) -> Optional[bool]:
+    """Return the bool behind a WinRT boxed value, or a plain bool unchanged."""
 
     if value is None:
         return None
@@ -111,6 +142,27 @@ def tristate_bool(value: object) -> Optional[bool]:
         return value
     if isinstance(value, (int, float)):
         return value != 0
+    try:
+        from winrt.system import unbox_boolean
+    except ImportError:
+        return None
+    try:
+        return bool(unbox_boolean(value))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def tristate_bool(value: object) -> Optional[bool]:
+    """Read a property that may be bool, 0/1, a boxed bool or a boxed string.
+
+    ``None`` means "the platform did not report this property". Callers must
+    keep that distinct from ``False``: an unavailable property is not evidence
+    that the remote disconnected.
+    """
+
+    result = _unbox_bool(value)
+    if result is not None:
+        return result
     text = str(value).strip().lower()
     if text in {"1", "true", "yes", "on"}:
         return True
@@ -119,8 +171,48 @@ def tristate_bool(value: object) -> Optional[bool]:
     return None
 
 
+# BLE RSSI endpoints used for the display mapping. A paired remote a few
+# centimetres away reads around -40 dBm; -90 dBm is the edge of a usable link.
+RSSI_DBM_FULL = -40
+RSSI_DBM_EMPTY = -90
+
+
+def dbm_to_percent(dbm: int) -> int:
+    """Map a BLE RSSI (dBm, negative) to a display percentage.
+
+    Linear between ``RSSI_DBM_EMPTY`` (0%) and ``RSSI_DBM_FULL`` (100%),
+    clamped outside that range. Kept separate from ``signal_percent`` so the
+    curve can be tuned without touching the status-file normalization.
+    """
+
+    return max(0, min(100, int(round(
+        (dbm - RSSI_DBM_EMPTY) / (RSSI_DBM_FULL - RSSI_DBM_EMPTY) * 100))))
+
+
+def signal_percent(value: object) -> Optional[int]:
+    """Normalize an AEP signal reading to a 0..100 display percentage.
+
+    Two shapes reach this function:
+
+    * raw ``System.Devices.Aep.SignalStrength`` from ``_read_paired_states``:
+      a WinRT-boxed RSSI in dBm (negative), mapped via ``dbm_to_percent``;
+    * a percentage already stored in the status file (0..100), clamped
+      unchanged so the read path is idempotent.
+
+    ``None`` means the platform did not report a signal.
+    """
+
+    number = _unbox_int(value)
+    if number is None:
+        return None
+    if number < 0:
+        return dbm_to_percent(number)
+    return max(0, min(100, number))
+
+
 def _normalize_device_row(row: object) -> Optional[dict]:
-    if not isinstance(row, dict) or not set(row) <= {"connected", "present"}:
+    if not isinstance(row, dict) or not set(row) <= {
+            "connected", "present", "signal", CONNECTED_AT_KEY}:
         return None
     result = {}
     for name in ("connected", "present"):
@@ -131,6 +223,14 @@ def _normalize_device_row(row: object) -> Optional[dict]:
         if row[name] is not None and value is None:
             return None
         result[name] = value
+    result["signal"] = signal_percent(row.get("signal"))
+    connected_at = row.get(CONNECTED_AT_KEY)
+    result[CONNECTED_AT_KEY] = (
+        float(connected_at)
+        if isinstance(connected_at, (int, float))
+        and not isinstance(connected_at, bool)
+        else None
+    )
     return result
 
 
@@ -370,10 +470,62 @@ class RemoteConnectionMonitor:
             winrt.device_information.
             find_all_async_aqs_filter_and_additional_properties(
                 selector,
-                [CONTAINER_PROPERTY, CONNECTED_PROPERTY, PRESENT_PROPERTY],
+                [CONTAINER_PROPERTY, CONNECTED_PROPERTY,
+                 DEVICE_CONNECTED_PROPERTY, PRESENT_PROPERTY,
+                 SIGNAL_PROPERTY],
             ),
             timeout=_WINRT_POLL_TIMEOUT_SECONDS,
         )
+        # Windows Settings itself uses the "connected devices" AQS selector;
+        # the AEP properties are unreliable on some Win10 stacks (现场截图里
+        # 系统显示「已配对」而属性仍报连接). Ask the same selector so the
+        # settings window follows the OS exactly. If the call fails we fall
+        # back to the property-derived value rather than claiming a disconnect.
+        connected_keys: set[str] | None = None
+        try:
+            connected_selector = (
+                winrt.bluetooth_le_device
+                .get_device_selector_from_connection_status(
+                    winrt.bluetooth_connection_status.CONNECTED)
+            )
+            # The locked winrt 3.2.1 projection exposes the AQS-filtered
+            # DeviceInformation overload under this distinct name (there is no
+            # ``find_all_async(selector)`` overload). Requesting the container
+            # property explicitly is required because candidate_key() reads it
+            # from info.properties. Getting either detail wrong raises here and
+            # used to be swallowed below, leaving connected=None forever -
+            # which is exactly the "system says paired, software says connecting"
+            # symptom. Fall back to the AEP properties only on a genuine OS
+            # error, and log why so the next field report can tell them apart.
+            find_connected = getattr(
+                winrt.device_information,
+                "find_all_async_aqs_filter_and_additional_properties",
+                None,
+            )
+            if find_connected is None:
+                raise AttributeError(
+                    "DeviceInformation.find_all_async_aqs_filter_and_additional_properties")
+            connected_devices = await asyncio.wait_for(
+                find_connected(connected_selector, [CONTAINER_PROPERTY]),
+                timeout=_WINRT_POLL_TIMEOUT_SECONDS,
+            )
+            connected_keys = set()
+            for info in connected_devices:
+                try:
+                    connected_keys.add(remote_selection.candidate_key(info))
+                except (
+                    remote_selection.SelectionError,
+                    OSError,
+                    TypeError,
+                    ValueError,
+                ):
+                    continue
+        except Exception as exc:  # noqa: BLE001 - optional OS signal, never fatal
+            self._logger.info(
+                "remote connection monitor connected-list query failed: "
+                "error_type=%s message=%s",
+                type(exc).__name__, exc)
+            connected_keys = None
         observed: dict[str, dict] = {}
         for info in devices:
             try:
@@ -394,12 +546,20 @@ class RemoteConnectionMonitor:
                 continue
             try:
                 connected = properties.get(CONNECTED_PROPERTY)
+                if connected is None:
+                    connected = properties.get(DEVICE_CONNECTED_PROPERTY)
                 present = properties.get(PRESENT_PROPERTY)
+                signal = properties.get(SIGNAL_PROPERTY)
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
             observed[key] = {
-                "connected": tristate_bool(connected),
+                "connected": (
+                    key in connected_keys
+                    if connected_keys is not None
+                    else tristate_bool(connected)
+                ),
                 "present": tristate_bool(present),
+                "signal": signal_percent(signal),
             }
         return observed
 
@@ -409,7 +569,8 @@ class RemoteConnectionMonitor:
     def _signature(states: Mapping[str, Mapping[str, object]]) -> tuple:
         return tuple(
             sorted(
-                (key, row.get("connected"), row.get("present"))
+                (key, row.get("connected"), row.get("present"),
+                 row.get("signal"), row.get(CONNECTED_AT_KEY))
                 for key, row in states.items()
             )
         )
@@ -422,9 +583,21 @@ class RemoteConnectionMonitor:
             states = {}
             for key in self._watch_keys:
                 row = observed.get(key) or {}
+                previous_row = previous.get(key) or {}
+                connected_at = previous_row.get(CONNECTED_AT_KEY)
+                if (
+                    not first
+                    and row.get("connected") is True
+                    and previous_row.get("connected") is not True
+                ):
+                    # A→B→A: the remote came back to this host; the Qt side
+                    # uses this stamp to re-enumerate the HID lease.
+                    connected_at = now
                 states[key] = {
                     "connected": row.get("connected"),
                     "present": row.get("present"),
+                    "signal": row.get("signal"),
+                    CONNECTED_AT_KEY: connected_at,
                     "observed_at": now,
                 }
             selected_before = (
@@ -514,6 +687,8 @@ class RemoteConnectionMonitor:
                 key: {
                     "connected": row.get("connected"),
                     "present": row.get("present"),
+                    "signal": row.get("signal"),
+                    CONNECTED_AT_KEY: row.get(CONNECTED_AT_KEY),
                 }
                 for key, row in states.items()
             },

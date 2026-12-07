@@ -344,13 +344,19 @@ class ButtonMappingModel(QAbstractListModel):
             return
         button_id = self._button_ids[row]
         original = self._action_text[button_id]
+        model_index = self.index(row, 0)
         if settings_ui.action_text_matches_original(text, original):
+            # 录制鼠标路径的步骤按名称登记在注册表里，名称不变时文本也不变；
+            # 同名重录/改步骤必须强制刷新，否则保存时会被当成“没改”跳过。
+            if settings_ui.is_mouse_macro_action_text(text):
+                self.dataChanged.emit(model_index, model_index, [self.ActionTextRole])
+                self.actionEdited.emit(button_id, text)
+                self.mappingEdited.emit()
             return
         text = settings_ui.normalize_action_text(text)
         if text == self._action_text[button_id]:
             return
         self._action_text[button_id] = text
-        model_index = self.index(row, 0)
         self.dataChanged.emit(model_index, model_index, [self.ActionTextRole])
         self.actionEdited.emit(button_id, text)
         self.mappingEdited.emit()
@@ -366,18 +372,21 @@ class ButtonMappingModel(QAbstractListModel):
             return
         button_id = self._button_ids[row]
         original = self._secondary_action_text[button_id][trigger]
-        if settings_ui.action_text_matches_original(text, original):
-            return
-        text = settings_ui.normalize_action_text(text)
-        if text == self._secondary_action_text[button_id][trigger]:
-            return
-        self._secondary_action_text[button_id][trigger] = text
         model_index = self.index(row, 0)
         role = (
             self.DoubleClickTextRole
             if trigger == key_mapping.ButtonTrigger.DOUBLE_CLICK.value
             else self.LongPressTextRole
         )
+        if settings_ui.action_text_matches_original(text, original):
+            if settings_ui.is_mouse_macro_action_text(text):
+                self.dataChanged.emit(model_index, model_index, [role])
+                self.mappingEdited.emit()
+            return
+        text = settings_ui.normalize_action_text(text)
+        if text == self._secondary_action_text[button_id][trigger]:
+            return
+        self._secondary_action_text[button_id][trigger] = text
         self.dataChanged.emit(model_index, model_index, [role])
         self.mappingEdited.emit()
 
@@ -401,6 +410,37 @@ class ButtonMappingModel(QAbstractListModel):
                         model_index, model_index, [self.ActionTextRole]
                     )
                 break
+
+    @Slot(str, str, result=int)
+    def relabelActions(self, old_text: str, new_text: str) -> int:
+        """把引用旧组合动作显示文本的格子换成改名后的文本。"""
+        old = str(old_text or "").strip()
+        new = str(new_text or "").strip()
+        if not old or not new or old == new:
+            return 0
+        changed = 0
+        for row, button_id in enumerate(self._button_ids):
+            if self._action_text[button_id] == old:
+                self._action_text[button_id] = new
+                model_index = self.index(row, 0)
+                self.dataChanged.emit(
+                    model_index, model_index, [self.ActionTextRole]
+                )
+                changed += 1
+            secondary = self._secondary_action_text[button_id]
+            for trigger, role in (
+                (key_mapping.ButtonTrigger.DOUBLE_CLICK.value, self.DoubleClickTextRole),
+                (key_mapping.ButtonTrigger.LONG_PRESS.value, self.LongPressTextRole),
+            ):
+                if secondary.get(trigger) != old:
+                    continue
+                secondary[trigger] = new
+                model_index = self.index(row, 0)
+                self.dataChanged.emit(model_index, model_index, [role])
+                changed += 1
+        if changed:
+            self.mappingEdited.emit()
+        return changed
 
     def clear_voice_action(self, slot: int, label: str = "") -> None:
         """Reset buttons bound to a deleted voice key back to 禁用."""

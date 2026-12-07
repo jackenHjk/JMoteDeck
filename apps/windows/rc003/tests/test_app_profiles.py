@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from motedeck import app_profiles, config, device_catalog, key_mapping, mapping_presets
+from motedeck import (
+    app_profiles, config, device_catalog, key_mapping, mapping_presets,
+    remote_selection,
+)
 
 
 class AppProfileStoreTests(unittest.TestCase):
@@ -709,6 +712,50 @@ class AppProfileStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app_profiles.validate_mapping(value, self.profile, partial=True)
         self.assertEqual(key_mapping.MAX_VOICE_SLOTS, 99)
+
+
+class UserConfigurationTests(unittest.TestCase):
+    def _document(self, key="a" * 64, name="用户 A"):
+        return app_profiles.build_user_configuration(
+            {"key": key, "name": name, "profile": device_catalog.RC003_ID},
+            {"gain_db": 6, "voice_hotkey": "alt+v"},
+            {"bindings": {"ok": {"kind": "escape", "keys": []}},
+             "secondary_bindings": {}, "display_notes": {}},
+            [],
+        )
+
+    def test_user_configuration_round_trip_carries_identity(self):
+        document = self._document()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "user.json"
+            app_profiles.write_user_configuration(path, document, root / "data")
+            loaded = app_profiles.read_user_configuration(path)
+        self.assertEqual(loaded["user"]["key"], "a" * 64)
+        self.assertEqual(loaded["user"]["name"], "用户 A")
+        self.assertEqual(loaded["settings"]["gain_db"], 6)
+        self.assertEqual(loaded["bindings"]["bindings"]["ok"]["kind"], "escape")
+        self.assertEqual(loaded["voice_keys"], [])
+
+    def test_user_configuration_rejects_missing_identity(self):
+        document = self._document()
+        document["user"] = {"name": "用户 A", "profile": device_catalog.RC003_ID}
+        with self.assertRaises(ValueError):
+            app_profiles.validate_user_configuration(document)
+
+    def test_user_configuration_rejects_invalid_remote_key(self):
+        document = self._document()
+        document["user"]["key"] = "not-a-key"
+        with self.assertRaises(ValueError):
+            app_profiles.validate_user_configuration(document)
+
+    def test_export_cannot_target_the_configuration_directory(self):
+        document = self._document()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(ValueError):
+                app_profiles.write_user_configuration(
+                    root / "config" / "user.json", document, root / "config")
 
 
 if __name__ == "__main__":

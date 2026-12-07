@@ -176,6 +176,31 @@ class SelectConnectableCandidateTests(unittest.TestCase):
 
         self.assertIs(chosen, candidate)
 
+    def test_saved_device_resolves_by_either_container_digest_without_name_filter(self):
+        primary = "a" * 64
+        alternate = "b" * 64
+        candidate = identity.RC003Candidate(
+            name="AK992 5.0-1", hardware_match=False, handle=object(),
+            device_key=primary, device_keys=frozenset({primary, alternate}),
+        )
+
+        async def probe(_candidate):
+            raise AssertionError("the selected device must not be re-probed")
+
+        chosen = _run(
+            select_connectable_candidate([candidate], selected_key=alternate, probe=probe)
+        )
+        self.assertIs(chosen, candidate)
+
+    def test_saved_device_that_is_not_present_fails_closed(self):
+        candidate = identity.RC003Candidate(
+            name="Chromecast Remote", hardware_match=False, handle=object(),
+            device_key="a" * 64, profile=identity.CHROMECAST_PROFILE,
+            device_keys=frozenset({"a" * 64}),
+        )
+        with self.assertRaises(identity.NoCandidateFoundError):
+            _run(select_connectable_candidate([candidate], selected_key="c" * 64))
+
     def test_multiple_matches_select_the_only_reachable_voice_device(self):
         candidates = self._candidates()
 

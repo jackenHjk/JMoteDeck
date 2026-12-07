@@ -25,6 +25,17 @@ from . import remote_layout, remote_selection
 MODULE = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "umdf" / "microsoft.bluetooth.profiles.hidovergatt.dll"
 _TESTED_SHA256 = "8a18571ddfa447bd590354ccdf7800b815a098806359ab195d395158f9d07cc5"
 _TESTED_RVA = 0x12FCC
+# 已验证构建：DLL 的 SHA256 -> 按键回调 RVA。新增适配时在这里加一行即可，
+# 没有登记的构建继续走微软公开 PDB。地址必须来自该构建本身的符号或实测，
+# 不能靠猜，否则可能 hook 到别的函数。
+# Windows 11 26H2 的 hidovergatt.dll（文件版本 10.0.26100.1），RVA 来自该构建的公开 PDB。
+_KNOWN_BUILD_RVAS = {
+    _TESTED_SHA256: _TESTED_RVA,
+    "63633289822aa0157adb32e0ec062bf0f3cb31db25bdfc92eb8e39cea0a5475a": 0x18DAC,
+}
+# 微软确认该构建没有发布符号时记住结果，避免同一进程里反复下载同一个 404。
+_PDB_FAILURES = {}
+SYMBOL_REASONS = frozenset({"hid_symbol_unavailable", "hid_symbol_no_public_pdb"})
 _HID_SERVICE = "{00001812-0000-1000-8000-00805f9b34fb}"
 # A: eight-byte reports; B: two-byte Consumer usages from the same model family.
 _GOOGLE_HARDWARE = (
@@ -108,31 +119,115 @@ def _symbol_cache() -> Path:
     return Path(root) / "RemoteMic" / "HidSymbols"
 
 
-def _ensure_pdb(module: Path) -> Path:
-    name, index = _pdb_identity(module)
+def _record_symbol(record, state, sha256, pdb_index="", http_status=-1, pdb_bytes=-1):
+    """把符号解析结果交给调用方写进诊断日志；只接受合法格式，避免污染证据。"""
+    if record is None or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        return
+    try:
+        record(state=state, sha256=sha256, pdb_index=pdb_index,
+               http_status=http_status, pdb_bytes=pdb_bytes)
+    except Exception:
+        pass
+
+
+def _system_proxy() -> str:
+    """返回已启用的 Windows 系统 HTTP 代理（curl --proxy 参数格式）。
+
+    curl 不读取 WinINET 系统代理，代理软件只开「系统代理」时直连照样超时。
+    只读当前用户的 Internet Settings，不解析 PAC（AutoConfigURL）。
+    """
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+    except OSError:
+        return ""
+    if type(enabled) is not int or not enabled or not isinstance(server, str):
+        return ""
+    server = server.strip()
+    if not server:
+        return ""
+    if "=" in server:
+        # 形如 "http=127.0.0.1:7890;https=127.0.0.1:7890"；curl 的单个 --proxy
+        # 对所有协议生效，优先取 http 条目，拿不到再退回 https 条目。
+        entries = {}
+        for part in server.split(";"):
+            scheme, separator, value = part.partition("=")
+            if separator:
+                entries[scheme.strip().lower()] = value.strip()
+        server = entries.get("http") or entries.get("https") or ""
+        if not server:
+            return ""
+    if "://" not in server:
+        server = "http://" + server
+    return server
+
+
+def _fetch_pdb(url: str, temporary: Path, proxy: str) -> tuple[int, bool]:
+    """执行一次 curl 下载；返回 (HTTP 状态码, 是否拿到完整 PDB)。"""
+    curl = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+    command = [str(curl), "--location", "--silent", "--show-error",
+               "--connect-timeout", "4", "--max-time", "12",
+               "--max-filesize", "2097152", "--write-out", "%{http_code}",
+               "--output", str(temporary), url]
+    if proxy:
+        command[1:1] = ["--proxy", proxy]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, False
+    text = result.stdout.decode("ascii", "ignore").strip()
+    status = int(text) if text.isdigit() else -1
+    complete = (
+        result.returncode == 0
+        and temporary.is_file()
+        and 100_000 <= temporary.stat().st_size <= 2_097_152
+        and temporary.read_bytes()[:32].startswith(b"Microsoft C/C++ MSF 7.00")
+    )
+    return status, complete
+
+
+def _ensure_pdb(module: Path, digest: str, record=None) -> tuple[Path, str]:
+    try:
+        name, index = _pdb_identity(module)
+    except TapError:
+        _record_symbol(record, "download_failed", digest)
+        raise
+    cached = _PDB_FAILURES.get(digest)
+    if cached is not None:
+        _record_symbol(record, "no_public_pdb", digest, index, 404)
+        raise TapError(cached)
     target = _symbol_cache() / name / index / name
     if target.is_file() and target.stat().st_size <= 2_097_152 and target.read_bytes()[:32].startswith(b"Microsoft C/C++ MSF 7.00"):
-        return target
+        return target, index
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f"{name}.{os.getpid()}.{threading.get_ident()}.tmp")
     url = f"https://msdl.microsoft.com/download/symbols/{name}/{index}/{name}"
-    curl = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
-    try:
-        result = subprocess.run(
-            [str(curl), "--fail", "--location", "--silent", "--show-error", "--max-time", "15",
-             "--max-filesize", "2097152", "--output", str(temporary), url],
-            capture_output=True, timeout=18, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if result.returncode or not temporary.is_file() or not 100_000 <= temporary.stat().st_size <= 2_097_152:
-            raise TapError("hid_symbol_unavailable")
-        if not temporary.read_bytes()[:32].startswith(b"Microsoft C/C++ MSF 7.00"):
-            raise TapError("hid_symbol_unavailable")
-        os.replace(temporary, target)
-        return target
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise TapError("hid_symbol_unavailable") from exc
-    finally:
+    # 代理软件通常只开系统代理：先走系统代理（成功就不用等直连超时），
+    # 再直连兜底。下载失败不写入进程内的 404 备忘，下一次启动和后台预取
+    # 都会重新尝试；只有微软明确返回 404 才记成「没有公开符号」。
+    proxy = _system_proxy()
+    status = -1
+    for attempt_proxy in ([proxy] if proxy else []) + [""]:
+        status, complete = _fetch_pdb(url, temporary, attempt_proxy)
+        if status == 404:
+            _PDB_FAILURES[digest] = "hid_symbol_no_public_pdb"
+            _record_symbol(record, "no_public_pdb", digest, index, status)
+            raise TapError("hid_symbol_no_public_pdb")
+        if complete:
+            os.replace(temporary, target)
+            return target, index
         temporary.unlink(missing_ok=True)
+    _record_symbol(record, "download_failed", digest, index, status)
+    raise TapError("hid_symbol_unavailable")
 
 
 class _SymbolInfo(ctypes.Structure):
@@ -146,8 +241,9 @@ class _SymbolInfo(ctypes.Structure):
                 ("Name", wintypes.WCHAR * 1)]
 
 
-def _resolve_pdb_symbol(module: Path) -> int:
-    _ensure_pdb(module)
+def _resolve_pdb_symbol(module: Path, digest: str, record=None) -> int:
+    target, index = _ensure_pdb(module, digest, record)
+    size = target.stat().st_size
     dbghelp = ctypes.WinDLL("dbghelp", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
@@ -163,10 +259,12 @@ def _resolve_pdb_symbol(module: Path) -> int:
     dbghelp.SymCleanup.argtypes = (wintypes.HANDLE,)
     dbghelp.SymCleanup.restype = wintypes.BOOL
     if not dbghelp.SymInitializeW(process, str(_symbol_cache()), False):
+        _record_symbol(record, "symbol_missing", digest, index, 200, size)
         raise TapError("hid_symbol_unavailable")
     try:
         base = dbghelp.SymLoadModuleExW(process, None, str(module), None, 0, 0, None, 0)
         if not base:
+            _record_symbol(record, "symbol_missing", digest, index, 200, size)
             raise TapError("hid_symbol_unavailable")
         matches = []
         callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.POINTER(_SymbolInfo), wintypes.ULONG, wintypes.LPVOID)
@@ -180,15 +278,24 @@ def _resolve_pdb_symbol(module: Path) -> int:
 
         callback = callback_type(collect)
         if not dbghelp.SymEnumSymbolsW(process, base, "*", callback, None) or len(matches) != 1:
+            _record_symbol(record, "symbol_missing", digest, index, 200, size)
             raise TapError("hid_symbol_unavailable")
+        _record_symbol(record, "resolved", digest, index, 200, size)
         return matches[0]
     finally:
         dbghelp.SymCleanup(process)
 
 
-def callback_rva(module: Path = MODULE) -> int:
-    digest = hashlib.sha256(module.read_bytes()).hexdigest()
-    rva = _TESTED_RVA if digest == _TESTED_SHA256 else _resolve_pdb_symbol(module)
+def callback_rva(module: Path = MODULE, record=None) -> int:
+    try:
+        digest = hashlib.sha256(module.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise TapError("hid_symbol_unavailable") from exc
+    rva = _KNOWN_BUILD_RVAS.get(digest)
+    if rva is None:
+        rva = _resolve_pdb_symbol(module, digest, record)
+    else:
+        _record_symbol(record, "match", digest)
     import pefile
 
     image = pefile.PE(str(module), fast_load=True)
@@ -287,6 +394,10 @@ class HidTap:
         self.overflow = threading.Event()
         self.session = self.script = None
         self.pid = self.address = None
+        self.symbol = None
+
+    def _note_symbol(self, **row):
+        self.symbol = row
 
     def _put(self, event):
         try:
@@ -298,7 +409,8 @@ class HidTap:
     def start(self):
         import frida
         pid, address = selected_host_and_address(self.entity)
-        rva = callback_rva()
+        self.symbol = None
+        rva = callback_rva(record=self._note_symbol)
         source = (_SCRIPT.replace("__PATH__", json.dumps(str(MODULE).lower().replace("\\", "/")))
                  .replace("__ADDRESS__", json.dumps(list(bytes.fromhex(address)[::-1])))
                  .replace("__RVA__", str(rva))
@@ -360,3 +472,35 @@ class HidTap:
             except Exception:
                 pass
             self.session = None
+
+
+def google_remote_present() -> bool:
+    """当前系统是否登记了受支持的谷歌 HID 遥控器（不要求已选中）。"""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\BTHLEDevice") as root:
+            for index in range(winreg.QueryInfoKey(root)[0]):
+                name = winreg.EnumKey(root, index).casefold()
+                if name.startswith(_HID_SERVICE) and any(hardware in name for hardware in _GOOGLE_HARDWARE):
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def prefetch_symbols() -> None:
+    """提前把当前驱动构建的 PDB 下载进缓存，供之后启动的接收服务直接命中。
+
+    尽力而为：没有谷歌遥控器、构建已内置在对照表里、或下载失败都直接返回，
+    不改变任何状态；启动服务时仍会按同一套代理/直连逻辑再试一次。
+    """
+    try:
+        if not MODULE.is_file() or not google_remote_present():
+            return
+        digest = hashlib.sha256(MODULE.read_bytes()).hexdigest()
+        if digest in _KNOWN_BUILD_RVAS:
+            return
+        _ensure_pdb(MODULE, digest)
+    except (OSError, TapError):
+        return

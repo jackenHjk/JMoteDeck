@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Effects
 import Qt.labs.platform as Platform
 import MoteDeckSettings 1.0
 
@@ -64,12 +65,19 @@ ApplicationWindow {
             ? voicePageLoader.item : null
     }
 
+    function usersPage() {
+        return usersPageLoader.status === Loader.Ready
+            ? usersPageLoader.item : null
+    }
+
     function currentPageItem() {
         if (tabBar.currentIndex === 0)
             return devicePage
         if (tabBar.currentIndex === 1)
             return buttonsPage()
-        return voicePage()
+        if (tabBar.currentIndex === 2)
+            return voicePage()
+        return usersPage()
     }
 
     function currentPageFirstFocusItem() {
@@ -104,7 +112,7 @@ ApplicationWindow {
     }
 
     function requestPage(index) {
-        if (index < 0 || index > 2 || index === tabBar.currentIndex
+        if (index < 0 || index > 3 || index === tabBar.currentIndex
                 || SettingsController.settingsSaveBusy
                 || unsavedExitDialog.exitCommitInProgress
                 || window.applicationExitInProgress)
@@ -293,8 +301,14 @@ ApplicationWindow {
             applicationUpdateDialog.open()
         }
         function onApplicationUpdateNotificationRequested(message) {
+            systemTrayIcon.lastMessageKind = "update"
             systemTrayIcon.showMessage(SettingsController.applicationDisplayName,
                 message, Platform.SystemTrayIcon.Information)
+        }
+        function onRemoteConnectedNotificationRequested(message) {
+            systemTrayIcon.lastMessageKind = "connected"
+            systemTrayIcon.showMessage(SettingsController.applicationDisplayName,
+                message, Platform.SystemTrayIcon.Information, 3000)
         }
     }
 
@@ -425,6 +439,7 @@ ApplicationWindow {
 
             UiLabel {
                 objectName: "applicationUpdateMessage"
+                visible: text.length > 0
                 tokens: window.tokens
                 kind: bodyKind
                 Layout.fillWidth: true
@@ -442,7 +457,7 @@ ApplicationWindow {
                 kind: noteKind
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
-                text: qsTr("当前版本：%1\nGitHub 版本：%2")
+                text: qsTr("当前版本 %1 · GitHub %2")
                     .arg(SettingsController.applicationVersion)
                     .arg(SettingsController.applicationUpdateLatestVersion)
             }
@@ -463,39 +478,114 @@ ApplicationWindow {
                     .arg(SettingsController.applicationUpdatePackageSizeText)
             }
 
-            UiLabel {
-                visible: applicationUpdateNotes.visible
-                tokens: window.tokens
-                kind: noteKind
+            // 发布说明截图：裁切成与说明同宽的横幅，底部渐隐到说明底色。
+            ColumnLayout {
                 Layout.fillWidth: true
-                text: qsTr("更新说明")
-                font.weight: Font.Medium
-            }
+                spacing: 0
 
-            ScrollView {
-                id: applicationUpdateNotes
-                objectName: "applicationUpdateNotes"
-                visible: SettingsController.applicationUpdateReleaseNotes.length > 0
-                    && SettingsController.applicationUpdateState !== "check_error"
-                Layout.fillWidth: true
-                Layout.preferredHeight: 118
-                clip: true
+                Rectangle {
+                    id: applicationUpdateReleaseImageFrame
+                    objectName: "applicationUpdateReleaseImageFrame"
+                    // 不能绑定子项的 visible（父子可见性互相影响会一直为 false）。
+                    visible: SettingsController.applicationUpdateReleaseImageUrl.length > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 200
+                    color: "transparent"
+                    clip: true
 
-                TextArea {
-                    width: applicationUpdateNotes.availableWidth
-                    readOnly: true
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    textFormat: TextEdit.PlainText
-                    text: SettingsController.applicationUpdateReleaseNotes
-                    font.family: window.tokens.fontFamily
-                    font.pixelSize: window.tokens.fontSizeSmall
-                    color: window.tokens.textPrimary
-                    background: Rectangle {
-                        color: window.tokens.fieldBackground
-                        border.width: window.tokens.hairlineWidth
-                        border.color: window.tokens.border
-                        radius: window.tokens.cornerRadiusControl
+                    Image {
+                        id: applicationUpdateReleaseImage
+                        objectName: "applicationUpdateReleaseImage"
+                        anchors.fill: parent
+                        visible: status !== Image.Error
+                        source: SettingsController.applicationUpdateReleaseImageUrl
+                        sourceSize.width: 520
+                        sourceSize.height: 400
+                        asynchronous: true
+                        cache: true
+                        fillMode: Image.PreserveAspectCrop
+                        // 用遮罩把裁切后的图片裁成圆角。
+                        layer.enabled: true
+                        layer.effect: MultiEffect {
+                            maskEnabled: true
+                            maskSource: applicationUpdateReleaseImageMask
+                        }
+                    }
+
+                    Item {
+                        id: applicationUpdateReleaseImageMask
+                        anchors.fill: parent
+                        visible: false
+                        layer.enabled: true
+
+                        Rectangle {
+                            anchors.fill: parent
+                            // 与下方说明文字直接相连，底部不留圆角。
+                            topLeftRadius: window.tokens.cornerRadiusControl
+                            topRightRadius: window.tokens.cornerRadiusControl
+                            bottomLeftRadius: 0
+                            bottomRightRadius: 0
+                            color: "white"
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 72
+                        topLeftRadius: 0
+                        topRightRadius: 0
+                        bottomLeftRadius: 0
+                        bottomRightRadius: 0
+                        gradient: Gradient {
+                            GradientStop {
+                                position: 0.0
+                                color: Qt.alpha(window.tokens.fieldBackground, 0)
+                            }
+                            GradientStop {
+                                position: 1.0
+                                color: window.tokens.fieldBackground
+                            }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    id: applicationUpdateNotes
+                    objectName: "applicationUpdateNotes"
+                    visible: SettingsController.applicationUpdateReleaseNotes.length > 0
+                        && SettingsController.applicationUpdateState !== "check_error"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 180
+                    clip: true
+
+                    TextArea {
+                        width: applicationUpdateNotes.availableWidth
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.Wrap
+                        textFormat: TextEdit.RichText
+                        text: SettingsController.applicationUpdateReleaseNotes
+                        font.family: window.tokens.fontFamily
+                        font.pixelSize: window.tokens.fontSizeBody
+                        color: window.tokens.textPrimary
+                        leftPadding: 12
+                        rightPadding: 12
+                        topPadding: 10
+                        bottomPadding: 10
+                        background: Rectangle {
+                            color: window.tokens.fieldBackground
+                            border.width: applicationUpdateReleaseImageFrame.visible
+                                ? 0 : window.tokens.hairlineWidth
+                            border.color: window.tokens.border
+                            radius: window.tokens.cornerRadiusControl
+                            // 有截图时上边缘与图片无缝衔接。
+                            topLeftRadius: applicationUpdateReleaseImageFrame.visible
+                                ? 0 : radius
+                            topRightRadius: applicationUpdateReleaseImageFrame.visible
+                                ? 0 : radius
+                        }
                     }
                 }
             }
@@ -568,6 +658,7 @@ ApplicationWindow {
                 CompactButton {
                     objectName: "openDownloadedApplicationUpdateButton"
                     visible: SettingsController.applicationUpdateState === "downloaded"
+                        && !SettingsController.applicationUpdateInstallerStarted
                     tokens: window.tokens
                     text: qsTr("打开桌面")
                     highlighted: true
@@ -727,9 +818,13 @@ ApplicationWindow {
         id: systemTrayIcon
         objectName: "systemTrayIcon"
         visible: true
+        property string lastMessageKind: ""
         icon.source: SettingsController.trayIconSource
         tooltip: SettingsController.trayTooltip
-        onMessageClicked: SettingsController.showApplicationUpdate()
+        onMessageClicked: {
+            if (lastMessageKind === "update")
+                SettingsController.showApplicationUpdate()
+        }
         onActivated: function(reason) {
             if (reason !== Platform.SystemTrayIcon.Context)
                 window.restoreWindow()
@@ -893,11 +988,15 @@ ApplicationWindow {
         id: bridgeStatusRefreshTimer
         objectName: "bridgeStatusRefreshTimer"
         // 托盘徽章要跟着语音模式走，轮询必须足够密才能跟手。
+        // 空闲时降到 1.5s 减少状态文件读取/UI 刷新；出现「假连接」（已连接
+        // 但没电量）或修复待处理时回到 500ms，保证秒级响应。
         interval: SettingsController.bridgeLaunchPhase === "saving"
             || SettingsController.bridgeLaunchPhase === "starting"
             || SettingsController.bridgeLaunchPhase === "waiting"
             || SettingsController.bridgeLaunchPhase === "reconnecting"
-            ? 500 : 600
+            || SettingsController.remoteBatteryLevel < 0
+            || SettingsController.bluetoothRepairNeeded
+            ? 500 : 1500
         repeat: true
         running: true
         onTriggered: {
@@ -1036,7 +1135,19 @@ ApplicationWindow {
                     checked: tabBar.currentIndex === 2
                     onPressed: window.requestPage(2)
                     Accessible.name: text
+                    KeyNavigation.tab: userTabButton
                     KeyNavigation.backtab: mappingTabButton
+                }
+                NavButton {
+                    id: userTabButton
+                    objectName: "userTabButton"
+                    tokens: window.tokens
+                    text: qsTr("用户")
+                    iconName: "user"
+                    checked: tabBar.currentIndex === 3
+                    onPressed: window.requestPage(3)
+                    Accessible.name: text
+                    KeyNavigation.backtab: voiceTabButton
                 }
             }
 
@@ -1044,7 +1155,8 @@ ApplicationWindow {
             Rectangle {
                 id: navigationIndicator
                 objectName: "navigationIndicator"
-                readonly property Item target: [deviceTabButton, mappingTabButton, voiceTabButton][tabBar.currentIndex] || deviceTabButton
+                readonly property Item target: [deviceTabButton, mappingTabButton,
+                    voiceTabButton, userTabButton][tabBar.currentIndex] || deviceTabButton
                 x: 0
                 y: navigationItems.y + target.y + 12
                 width: 3
@@ -1064,6 +1176,17 @@ ApplicationWindow {
                 tokens: window.tokens
                 level: SettingsController.remoteBatteryLevel
                 visible: SettingsController.remoteBatteryLevel >= 0
+            }
+
+            SignalGauge {
+                id: remoteSignalGauge
+                objectName: "remoteSignalGauge"
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: remoteBatteryGauge.top
+                anchors.bottomMargin: 8
+                tokens: window.tokens
+                level: SettingsController.remoteSignalStrength
+                visible: SettingsController.remoteSignalStrength >= 0
             }
         }
 
@@ -1347,6 +1470,19 @@ ApplicationWindow {
                                     tabTarget: deviceTabButton
                                     onOpenDeviceRequested: window.requestPage(0)
                                     onOpenButtonsRequested: window.requestPage(1)
+                                }
+                            }
+                        }
+                        Loader {
+                            id: usersPageLoader
+                            objectName: "usersPageLoader"
+                            active: tabBar.currentIndex === 3 || status === Loader.Ready
+                            sourceComponent: Component {
+                                UsersPage {
+                                    enabled: !SettingsController.configurationReadOnly
+                                    tokens: window.tokens
+                                    backTabTarget: userTabButton
+                                    tabTarget: deviceTabButton
                                 }
                             }
                         }

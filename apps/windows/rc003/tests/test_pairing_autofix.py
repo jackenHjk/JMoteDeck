@@ -5,12 +5,16 @@ automatic trigger is a previously paired remote flipping between "已连接" and
 "已配对" repeatedly inside a short window.
 """
 
+import asyncio
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
-from motedeck import pairing_autofix
+from motedeck import ble_connection_monitor, pairing_autofix
 
 KEY = "a" * 64
 OTHER = "b" * 64
@@ -58,6 +62,36 @@ class StateTests(unittest.TestCase):
             "x" * (pairing_autofix._MAX_STATE_BYTES + 1), encoding="utf-8")
         self.assertEqual(pairing_autofix.load_state(self.root),
                          pairing_autofix.empty_state())
+
+    def test_identity_mismatch_survives_a_restart(self):
+        state = pairing_autofix.empty_state()
+        pairing_autofix.mark_previously_connected(state, KEY)
+        changed, persistent = pairing_autofix.observe_identity_mismatch(
+            state, KEY, True, now=100.0)
+        self.assertTrue(changed)
+        self.assertFalse(persistent)
+        self.assertTrue(pairing_autofix.save_state(self.root, state))
+        # A new process has no in-memory poll counter, only the saved evidence.
+        loaded = pairing_autofix.load_state(self.root)
+        _, persistent = pairing_autofix.observe_identity_mismatch(
+            loaded, KEY, True,
+            now=100.0 + pairing_autofix.BROKEN_PERSIST_SECONDS)
+        self.assertTrue(persistent)
+
+    def test_healthy_link_clears_persistent_mismatch(self):
+        state = pairing_autofix.empty_state()
+        pairing_autofix.observe_identity_mismatch(state, KEY, True, now=100.0)
+        changed, persistent = pairing_autofix.observe_identity_mismatch(
+            state, KEY, False, now=200.0)
+        self.assertTrue(changed)
+        self.assertFalse(persistent)
+        self.assertEqual(state["devices"][KEY]["broken_since"], 0.0)
+
+    def test_real_repair_clears_persistent_mismatch(self):
+        state = pairing_autofix.empty_state()
+        pairing_autofix.observe_identity_mismatch(state, KEY, True, now=100.0)
+        pairing_autofix.record_repair(state, KEY, ok=True, now=110.0)
+        self.assertEqual(state["devices"][KEY]["broken_since"], 0.0)
 
 
 class FlapTests(unittest.TestCase):
@@ -213,12 +247,127 @@ class RepairGateTests(unittest.TestCase):
         self.assertEqual(self.state["devices"][KEY]["consecutive_failures"], 0)
         self.assertFalse(pairing_autofix.repairs_exhausted(self.state, KEY))
 
+    def test_no_op_attempt_only_starts_the_short_retry_cooldown(self):
+        pairing_autofix.record_attempt(self.state, KEY, now=1000.0)
+        row = self.state["devices"][KEY]
+        self.assertEqual(row["last_repair_at"], 0.0)
+        self.assertEqual(row["consecutive_failures"], 0)
+        self.assertEqual(
+            pairing_autofix.repair_gate(self.state, KEY, now=1005.0),
+            "retry_cooldown")
+        self.assertEqual(
+            pairing_autofix.repair_gate(
+                self.state, KEY,
+                now=1000.0 + pairing_autofix.AUTO_RETRY_COOLDOWN_SECONDS + 1),
+            "")
+
+    def test_real_repair_still_starts_the_15_minute_cooldown(self):
+        pairing_autofix.record_attempt(self.state, KEY, now=1000.0)
+        pairing_autofix.record_repair(self.state, KEY, ok=True, now=1001.0)
+        self.assertEqual(
+            pairing_autofix.repair_gate(
+                self.state, KEY,
+                now=1001.0 + pairing_autofix.AUTO_RETRY_COOLDOWN_SECONDS + 1),
+            "cooldown")
+
     def test_invalid_key_is_rejected_without_raising(self):
         state = pairing_autofix.empty_state()
         self.assertFalse(pairing_autofix.mark_previously_connected(state, "bad"))
         self.assertEqual(
             pairing_autofix.observe_connection(state, "bad", True), (False, False))
         self.assertIs(pairing_autofix.record_repair(state, "bad", ok=True), state)
+        self.assertIs(pairing_autofix.record_attempt(state, "bad"), state)
+        self.assertEqual(
+            pairing_autofix.observe_identity_mismatch(state, "bad", True),
+            (False, False))
+
+    def test_connected_state_comes_from_the_windows_connected_device_list(self):
+        from types import SimpleNamespace
+        from motedeck import remote_selection
+
+        guid = "11223344-5566-7788-99aa-bbccddeeff00"
+        expected_key = remote_selection.container_key(guid)
+
+        class Info:
+            properties = {
+                "System.Devices.Aep.ContainerId": guid,
+                "System.Devices.Aep.IsConnected": True,
+            }
+
+        async def find_all(selector, properties):
+            # Both the paired and the connected enumeration go through the
+            # AQS-filtered overload in the locked winrt 3.2.1 projection.
+            if selector == "paired":
+                self.assertIn("System.Devices.Aep.ContainerId", properties)
+                return [Info()]
+            if selector == "connected":
+                self.assertEqual(
+                    list(properties), ["System.Devices.Aep.ContainerId"])
+                return []
+            self.fail(f"unexpected selector: {selector!r}")
+
+        winrt = SimpleNamespace(
+            bluetooth_le_device=SimpleNamespace(
+                get_device_selector_from_pairing_state=lambda _: "paired",
+                get_device_selector_from_connection_status=lambda _: "connected",
+            ),
+            bluetooth_connection_status=SimpleNamespace(CONNECTED=1),
+            device_information=SimpleNamespace(
+                find_all_async_aqs_filter_and_additional_properties=find_all,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = ble_connection_monitor.RemoteConnectionMonitor(
+                config_root=Path(directory),
+                watch_keys=[expected_key],
+                selected_key=expected_key,
+                winrt=winrt,
+            )
+            observed = asyncio.run(monitor._read_paired_states())
+        self.assertIs(observed[expected_key]["connected"], False)
+
+    def test_signal_strength_is_clamped_to_a_percentage(self):
+        # Percentages from the status file pass through unchanged.
+        self.assertEqual(ble_connection_monitor.signal_percent(72), 72)
+        self.assertEqual(ble_connection_monitor.signal_percent(150), 100)
+        self.assertIsNone(ble_connection_monitor.signal_percent("weak"))
+
+    def test_aep_dbm_signal_is_mapped_to_a_percentage(self):
+        # Real AEP SignalStrength is a WinRT-boxed RSSI in dBm. -56 dBm is a
+        # strong nearby link; -90 is the edge; values map monotonically.
+        self.assertEqual(ble_connection_monitor.dbm_to_percent(-56), 68)
+        self.assertEqual(ble_connection_monitor.dbm_to_percent(-40), 100)
+        self.assertEqual(ble_connection_monitor.dbm_to_percent(-90), 0)
+        self.assertEqual(ble_connection_monitor.dbm_to_percent(-100), 0)
+        self.assertEqual(ble_connection_monitor.dbm_to_percent(-30), 100)
+        self.assertEqual(ble_connection_monitor.signal_percent(-56), 68)
+
+    def test_boxed_winrt_signal_is_unboxed(self):
+        class BoxedInt:
+            pass
+
+        class BoxedBool:
+            pass
+
+        def fake_unbox_int32(value):
+            if isinstance(value, BoxedInt):
+                return -56
+            raise OSError("wrong type")
+
+        def fake_unbox_boolean(value):
+            if isinstance(value, BoxedBool):
+                return True
+            raise OSError("wrong type")
+
+        with mock.patch.dict(
+            sys.modules,
+            {"winrt.system": SimpleNamespace(
+                unbox_int32=fake_unbox_int32,
+                unbox_boolean=fake_unbox_boolean)},
+        ):
+            self.assertEqual(ble_connection_monitor.signal_percent(BoxedInt()), 68)
+            self.assertIs(ble_connection_monitor.tristate_bool(BoxedBool()), True)
+            self.assertIsNone(ble_connection_monitor.tristate_bool(BoxedInt()))
 
 
 class WiringContractTests(unittest.TestCase):
@@ -304,7 +453,8 @@ class WiringContractTests(unittest.TestCase):
         self.assertIn("if host_unconfirmed:", controller)
         self.assertIn("QTimer.singleShot(0, self.restartBridge)", controller)
         self.assertIn("STAGES_AFTER_UNPAIR", controller)
-        self.assertIn("if ok or removed:", controller)
+        self.assertIn("if ok or removed or restart_after_noop:", controller)
+        self.assertIn("battery_missing", controller)
         self.assertIn("def _log_pairing_repair(", controller)
         repair = self._read("bluetooth_repair.py")
         self.assertIn("async def _find_paired_by_name(", repair)

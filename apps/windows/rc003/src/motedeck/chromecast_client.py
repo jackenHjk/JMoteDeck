@@ -20,6 +20,9 @@ from .chromecast_pipe_windows import Pipe, PipeError, api, inspect_peer, verify_
 
 _MESSAGES = {
     "source_unconfirmed": "还没有核实这只遥控器的信号，请唤醒遥控器后重新启动服务。",
+    "device_not_found": "系统没有给出这台已配对遥控器的蓝牙身份，可能还没连接上；请短按遥控器按键唤醒后重新启动服务，仍失败请导出日志。",
+    "device_ambiguous": "系统同时报告了多台同身份的蓝牙设备，无法唯一确认遥控器；请删除多余的已配对设备后重新启动服务。",
+    "device_open_failed": "系统未能打开这台遥控器的蓝牙设备对象；请重新配对后重试，仍失败请导出日志。",
     "unsupported_layout": "这只 Chromecast 的报告格式尚未验证，本次没有接收按键。",
     "input_interface_unavailable": "Windows 尚未提供谷歌遥控器的按键接口，请短按遥控器方向键后重新启动服务；仍失败请导出日志。",
     "input_identity_unconfirmed": "未找到属于所选谷歌遥控器的按键接口，请导出日志核查设备身份。",
@@ -31,8 +34,13 @@ _MESSAGES = {
     "capture_lost": "谷歌遥控器接收数据有丢失，已取消当前按键；请重新启动服务并导出日志。",
     "input_payload_unavailable": "Windows 只提供了谷歌遥控器的按键包头，缺少按键内容，已停止接收；请导出日志核查。",
     "hid_source_unconfirmed": "未能确认所选谷歌遥控器的按键来源，已停止接收；请导出日志核查。",
-    "hid_symbol_unavailable": "未能定位当前蓝牙驱动的按键入口，已停止接收；请检查网络后重试或导出日志。",
+    "hid_symbol_unavailable": "未能下载当前蓝牙驱动的符号文件，已停止接收；请检查网络后重试或导出日志。",
+    "hid_symbol_no_public_pdb": "当前 Windows 蓝牙驱动版本没有公开符号，已改用备用接收通道；备用通道也失败时请导出日志。",
+    "hid_gatt_unavailable": "当前 Windows 蓝牙驱动版本没有公开符号，备用接收通道也未能建立；请导出日志，我们会在后续版本适配。",
     "hid_capture_failed": "谷歌按键接收没有取得可靠报告，已停止接收；请导出日志核查。",
+    "hid_host_detached": "谷歌遥控器与系统的连接断开了，正在自动重连；长时间未恢复请唤醒遥控器。",
+    "hid_callback_failed": "谷歌按键接收的底层回调异常，正在自动重连；持续失败请导出日志。",
+    "hid_queue_overflow": "谷歌按键接收出现积压，正在自动重连；持续失败请导出日志。",
     "stopped": "Chromecast 按键接收已停止。",
     "peer_identity_failed": "接收进程身份核对失败，本次未开始接收；请提供日志核查。",
     "pipe_connect_failed": "接收进程未能建立通信，本次未开始接收；请提供日志核查。",
@@ -44,14 +52,18 @@ def message(reason):
 
 
 class Client:
-    def __init__(self, entity, *, mode, on_edge, on_lost=None, on_voice=None):
+    def __init__(self, entity, *, mode, on_edge, on_lost=None, on_voice=None, on_reopen=None,
+                 trace_enabled=None):
         if mode not in ("detect", "run", "setup") or (mode == "setup" and on_voice is not None):
             raise ValueError("invalid_mode")
         self.identity = SessionIdentity.create(entity)
         self.mode, self.on_edge = mode, on_edge
         self.on_lost = on_lost
         self.on_voice = on_voice
+        self.on_reopen = on_reopen
+        self._trace_enabled = trace_enabled
         self._voice_commands = queue.Queue(maxsize=32)
+        self._control_commands = queue.Queue(maxsize=8)
         self.cancel, self.finished, self.ready = threading.Event(), threading.Event(), threading.Event()
         self.thread = None
         self.reason = "capture_failed"
@@ -80,6 +92,23 @@ class Client:
                 and not self._first_worker_failure):
             self._first_worker_failure = event["reason"]
             diagnostics.request(self.identity.entity, event["reason"])
+
+    def _observe_evidence(self, event):
+        # The receiver emits this record every two seconds. Only keep it in
+        # app.log when the user explicitly enabled diagnostic tracing.
+        if not self._tracing:
+            return
+        logging.getLogger("motedeck").info(
+            "Chromecast evidence run=%s seq=%s record=%s",
+            self.identity.generation[:12],
+            event["seq"],
+            json.dumps(event["record"], separators=(",", ":")),
+        )
+
+    @property
+    def _tracing(self):
+        enabled = self._trace_enabled
+        return bool(enabled() if callable(enabled) else enabled)
 
     @property
     def is_running(self):
@@ -114,6 +143,21 @@ class Client:
         if self.finished.is_set() or self.cancel.is_set() or (cancel_event and cancel_event.is_set()):
             self.stop()
             raise RuntimeError(message(self.reason))
+
+    def request_retry_now(self) -> bool:
+        """Ask the live receiver to stop waiting out its reconnect backoff.
+
+        Only a running, authenticated worker gets the hint; a parked/failed
+        client must be restarted by the owner instead of receiving commands
+        through a dead pipe.
+        """
+        if self.cancel.is_set() or self.finished.is_set() or not self.is_running:
+            return False
+        try:
+            self._control_commands.put_nowait("retry")
+        except queue.Full:
+            return False
+        return True
 
     def stop(self):
         # Serialize with delivery: after stop returns no ordinary edge can run.
@@ -228,9 +272,10 @@ class Client:
                 now = time.monotonic()
                 if self.cancel.is_set() and not outgoing.closed:
                     pipe.write(outgoing.encode("stop"))
-                    # A fallback symbol lookup is bounded to 18 seconds; let
-                    # its worker finish and detach before declaring peer loss.
-                    stop_deadline = now + 25
+                    # A symbol lookup tries the system proxy and then a direct
+                    # connection (about 15 seconds each); let its worker finish
+                    # and detach before declaring peer loss.
+                    stop_deadline = now + 40
                 if stop_deadline is not None and now >= stop_deadline:
                     raise PipeError("peer_lost")
                 if not self.ready.is_set() and now > ready_deadline:
@@ -243,6 +288,12 @@ class Client:
                     last_heartbeat = now
                 while not outgoing.closed:
                     try:
+                        kind = self._control_commands.get_nowait()
+                    except queue.Empty:
+                        break
+                    pipe.write(outgoing.encode(kind))
+                while not outgoing.closed:
+                    try:
                         attempt, result = self._voice_commands.get_nowait()
                     except queue.Empty:
                         break
@@ -253,8 +304,7 @@ class Client:
                         break
                     event = incoming.decode(raw)
                     if event["type"] == "evidence":
-                        logging.getLogger("motedeck").info("Chromecast evidence run=%s seq=%s record=%s",
-                            self.identity.generation[:12], event["seq"], json.dumps(event["record"], separators=(",", ":")))
+                        self._observe_evidence(event)
                     elif event["type"] == "ready":
                         self.ready.set()
                         diagnostics.request(self.identity.entity, "ready")
@@ -266,6 +316,14 @@ class Client:
                                                 event["time"], event["button"], event["action"]))
                     elif event["type"] == "diagnostic":
                         self._observe_diagnostic(event)
+                        # 接收进程自愈期间用 device_open 的 begin/done 表示
+                        # “正在重连 / 已重新连上”，主程序据此更新连接状态。
+                        if (self.on_reopen is not None and event["stage"] == "device_open"
+                                and self.ready.is_set()):
+                            if event["phase"] == "begin":
+                                self.on_reopen(False)
+                            elif event["phase"] == "done":
+                                self.on_reopen(True)
                         logging.getLogger("motedeck").info(
                             "Chromecast worker: stage=%s phase=%s reason=%s event_kind=%s attribute=%s length=%s report_code=%s tail_nonzero=%s acl_header_parsed=%s acl_issue=%s acl_flags=%s acl_handle=%s acl_boundary=%s acl_declared_length=%s acl_actual_length=%s acl_length_relation=%s acl_handle_valid=%s acl_reserved_flags_clear=%s acl_payload_nonempty=%s acl_length_match=%s l2cap_header_parsed=%s l2cap_declared_length=%s l2cap_cid=%s att_header_parsed=%s att_opcode=%s att_attribute=%s att_missing_length=%s capture_metadata_available=%s capture_layout=%s capture_event_id=%s capture_event_version=%s capture_user_data_length=%s capture_property_length=%s capture_extracted_length=%s capture_length_match=%s",
                             *(event[key] for key in (

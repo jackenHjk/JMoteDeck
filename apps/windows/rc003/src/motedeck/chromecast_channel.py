@@ -26,10 +26,13 @@ HEARTBEAT_TIMEOUT = 10.0
 _BUTTONS = frozenset(remote_layout.CHROMECAST_REPORT_CODES)
 _BASE = frozenset({"version", "entity", "generation", "token", "seq", "type"})
 _REASONS = frozenset({"source_unconfirmed", "unsupported_layout", "radio_ambiguous",
+    "device_not_found", "device_ambiguous", "device_open_failed",
     "input_interface_unavailable", "input_identity_unconfirmed",
     "permission_required", "sensitive_logging_disabled", "sensitive_logging_enable_failed", "configured", "capture_lost", "capture_failed",
     "peer_lost", "stopped", "connection_changed", "input_payload_unavailable",
-    "hid_source_unconfirmed", "hid_symbol_unavailable", "hid_capture_failed", "invalid_message"})
+    "hid_source_unconfirmed", "hid_symbol_unavailable", "hid_capture_failed",
+    "hid_symbol_no_public_pdb", "hid_gatt_unavailable",
+    "hid_host_detached", "hid_callback_failed", "hid_queue_overflow", "invalid_message"})
 DIAGNOSTIC_REASONS = _REASONS | STOP_REASONS | frozenset({"cleanup_unconfirmed", "cleanup_failed"})
 DIAGNOSTIC_STAGES = frozenset({"start", "selection", "logging", "device_open", "source_probe",
     "capture", "receive", "voice_open", "voice_tick", "voice_stop", "voice_close", "capture_stop", "device_close"})
@@ -204,6 +207,10 @@ class Channel:
                         or not 1 <= message["attempt"] <= 2**31
                         or message.get("result") not in ("ready", "failed", "released", "release_failed", "stop")):
                     raise ChannelError("invalid_voice_host")
+            elif kind == "retry":
+                # 广播命中时的立即重连提示；无额外字段，不影响按键会话状态。
+                if self.sequence == 0:
+                    raise ChannelError("invalid_command")
             elif kind not in ("stop", "heartbeat") or self.sequence == 0:
                 raise ChannelError("invalid_command")
         elif kind == "evidence":

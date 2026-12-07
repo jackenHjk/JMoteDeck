@@ -79,7 +79,12 @@ class RuntimeStatusMixin:
 
     def request_connection_retry_now(self) -> None:
         if self._chromecast_real:
-            # The Chromecast receiver owns its own retry/stop cycle.
+            # The Chromecast receiver owns its own retry/stop cycle, but it can
+            # still be woken through the authenticated pipe. Returning False
+            # there means a fresh bridge is needed (parked after a failure).
+            runtime = self._chromecast_runtime
+            if runtime is not None and runtime.request_retry_now():
+                self._logger.info("Chromecast reconnect requested; backoff woken")
             return
         self._logger.info("manual reconnect requested; waking retry backoff")
         self._supervisor.request_retry_now()
@@ -118,6 +123,7 @@ class RuntimeStatusMixin:
                 watch_keys=watch_keys,
                 selected_key=self._selected_remote_key,
                 on_selected_changed=self._on_monitored_connection_changed,
+                poll_seconds=ble_connection_monitor.DEFAULT_POLL_SECONDS,
                 logger=self._logger,
             )
             started = monitor.start()
@@ -136,10 +142,13 @@ class RuntimeStatusMixin:
             self._logger.info("remote connection monitor stopped")
 
     def _on_monitored_connection_changed(self, connected: bool) -> None:
-        # Deliberately does not touch the supervisor: 0.2.7 owns its own retry
-        # cycle. Only the published status file matters for flap detection.
         self._logger.info(
             "monitored remote OS link changed: connected=%s", connected)
+        if not connected:
+            # A disappearing link must not tear down a live GATT session; the
+            # receiver's own disconnect event stays authoritative.
+            return
+        self.request_connection_retry_now()
 
     async def _runtime_status_heartbeat(self) -> None:
         while True:

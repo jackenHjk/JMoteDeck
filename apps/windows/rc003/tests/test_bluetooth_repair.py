@@ -144,6 +144,115 @@ class ProcessBoundaryTests(unittest.TestCase):
 
 
 class RepairFlowTests(unittest.TestCase):
+    def test_no_advertisement_keeps_the_stale_pairing_untouched(self):
+        # 2026-11-19: scanning was moved BEFORE the unpair. When the remote is
+        # asleep/out of range and no advertisement is found, Windows pairing
+        # must stay exactly as it was so the remote can reconnect on wake.
+        async def no_advertisement(name, timeout):
+            return None
+
+        async def must_not_unpair(info):
+            raise AssertionError("unpair must not run without an advertisement")
+
+        async def must_not_find(key):
+            raise AssertionError("stale pairing must not be touched before scan")
+
+        with mock.patch.object(
+            bluetooth_repair, "_scan_for_address", no_advertisement), \
+                mock.patch.object(bluetooth_repair, "_unpair", must_not_unpair), \
+                mock.patch.object(bluetooth_repair, "_find_paired", must_not_find), \
+                mock.patch.object(
+                    bluetooth_repair, "_find_paired_by_name", must_not_find), \
+                mock.patch.object(bluetooth_repair, "_pair") as pair:
+            result = asyncio.run(
+                bluetooth_repair._repair(KEY, NAME, scan_timeout=1.0))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "no_advertisement")
+        self.assertIn("配对保持不变", result["detail"])
+        self.assertNotIn("已移除", result["detail"])
+        pair.assert_not_called()
+        self.assertIn("no_advertisement", bluetooth_repair._VALID_STAGES)
+        self.assertNotIn(
+            "no_advertisement", bluetooth_repair.STAGES_AFTER_UNPAIR)
+        self.assertIn("no_advertisement", bluetooth_repair.BENIGN_STAGES)
+
+    def test_benign_stages_exclude_post_unpair_failures(self):
+        # A real unpair failure must still count as a failure; only the two
+        # "nothing was damaged" outcomes are benign.
+        self.assertEqual(
+            bluetooth_repair.BENIGN_STAGES,
+            frozenset({"no_advertisement", "unverified"}),
+        )
+        for stage in ("scan_timeout", "pair_failed", "verify_failed",
+                      "key_changed", "unpair_failed"):
+            self.assertNotIn(stage, bluetooth_repair.BENIGN_STAGES)
+
+    def test_outcomes_that_left_pairing_untouched_are_marked(self):
+        # 2026-11-20: a manual click ending in either of these stages must not
+        # start the 15-minute automatic-repair cooldown.
+        self.assertEqual(
+            bluetooth_repair.NO_PAIRING_CHANGE_STAGES,
+            frozenset({"no_advertisement", "unpair_failed"}),
+        )
+
+    def test_null_pairing_object_is_already_unpaired(self):
+        info = mock.Mock()
+        info.pairing = None
+        self.assertEqual(asyncio.run(bluetooth_repair._unpair(info)), 1)
+
+    def test_refused_unpair_reports_the_windows_status(self):
+        async def address(name, timeout):
+            return 0xAABBCCDDEEFF
+
+        async def refused_unpair(info):
+            return 4
+
+        async def must_not_pair(addr):
+            raise AssertionError("pair must not run after a refused unpair")
+
+        info = mock.Mock()
+        info.name = NAME
+        with mock.patch.object(bluetooth_repair, "_scan_for_address", address), \
+                mock.patch.object(
+                    bluetooth_repair, "_find_paired",
+                    mock.AsyncMock(return_value=info)), \
+                mock.patch.object(
+                    bluetooth_repair, "_find_paired_by_name",
+                    mock.AsyncMock(return_value=None)), \
+                mock.patch.object(bluetooth_repair, "_unpair", refused_unpair), \
+                mock.patch.object(bluetooth_repair, "_pair", must_not_pair):
+            result = asyncio.run(
+                bluetooth_repair._repair(KEY, NAME, scan_timeout=1.0))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "unpair_failed")
+        self.assertIn("status=4", result["detail"])
+
+    def test_unpair_exception_type_is_reported_without_raw_text(self):
+        async def address(name, timeout):
+            return 0xAABBCCDDEEFF
+
+        async def failed_unpair(info):
+            raise TimeoutError()
+
+        async def must_not_pair(addr):
+            raise AssertionError("pair must not run after a failed unpair")
+
+        info = mock.Mock()
+        info.name = NAME
+        with mock.patch.object(bluetooth_repair, "_scan_for_address", address), \
+                mock.patch.object(
+                    bluetooth_repair, "_find_paired",
+                    mock.AsyncMock(return_value=info)), \
+                mock.patch.object(
+                    bluetooth_repair, "_find_paired_by_name",
+                    mock.AsyncMock(return_value=None)), \
+                mock.patch.object(bluetooth_repair, "_unpair", failed_unpair), \
+                mock.patch.object(bluetooth_repair, "_pair", must_not_pair):
+            result = asyncio.run(
+                bluetooth_repair._repair(KEY, NAME, scan_timeout=1.0))
+        self.assertEqual(result["stage"], "unpair_failed")
+        self.assertIn("TimeoutError", result["detail"])
+
     def test_missing_stale_pairing_still_repairs_from_advertisement(self):
         # The real-world failure: Windows hides the damaged pairing from
         # enumeration. The old code returned "not_paired" here and could

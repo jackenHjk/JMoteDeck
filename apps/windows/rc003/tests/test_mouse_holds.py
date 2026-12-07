@@ -23,6 +23,7 @@ class MouseHoldWiringTests(wiring._AppWiringTestCase):
             "long_press": key_mapping.ButtonAction(kind).to_dict()}
 
     def press_long(self, button="ok", source="hid_tap"):
+        self._clear_button_debounce(button)
         self.app._on_button_event(button, True, event_source=source)
         self.timers[-1].fire()
 

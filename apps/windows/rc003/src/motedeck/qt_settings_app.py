@@ -906,6 +906,8 @@ def run_settings_window(
         model,
         start_hidden=start_hidden,
         start_bridge=start_bridge,
+        # 真实桌面入口才启用常驻广播监听；测试直接构造控制器不会拉起子进程。
+        enable_advertisement_watcher=True,
     )
     _connect_application_exit(app, controller)
 

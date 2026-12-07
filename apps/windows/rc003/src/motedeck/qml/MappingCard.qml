@@ -24,6 +24,8 @@ AbstractButton {
     property bool selectableGestures: false
     property string activeGesture: "single_click"
     signal gesturePicked(string gesture)
+    // 主卡片的手势格自己吃掉点击，由外层注入的回调带着 gesture 打开编辑面板。
+    property var openEditorForGesture: function(gesture) {}
 
     hoverEnabled: true
     implicitWidth: 300
@@ -36,6 +38,10 @@ AbstractButton {
     Accessible.name: buttonName + qsTr("按键映射")
 
     function displayBinding(text) {
+        // 录制的鼠标路径在配置里带内部前缀；卡片空间很窄，只显示用户名称。
+        if (typeof SettingsController !== "undefined"
+                && SettingsController.isMouseMacroText(text))
+            return SettingsController.mouseMacroCardText(text)
         const shortcuts = {
             "Escape": "Esc",
             "Return": "Enter",
@@ -163,6 +169,13 @@ AbstractButton {
             id: cellHover
             enabled: root.selectableGestures
             cursorShape: Qt.PointingHandCursor
+        }
+        // 主卡片上三个手势格各自吃掉本格点击，只发对应手势；
+        // 编辑面板里的选择器用上面的 TapHandler（selectableGestures）。
+        TapHandler {
+            enabled: !root.selectableGestures
+            acceptedButtons: Qt.LeftButton
+            onTapped: root.openEditorForGesture(cell.gestureId)
         }
 
         UiLabel {

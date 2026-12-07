@@ -619,7 +619,10 @@ def run_ble_diagnostics_subprocess_entrypoint(result_path: Optional[str]) -> int
             return 0 if _write({"verdict": BleDiagnosticsVerdict.ERROR.value}) else 1
 
         try:
-            identity.select_single_candidate(candidates)
+            # The diagnostics child must recognise every paired profile this
+            # build supports, not just Xiaomi RC003. The legacy RC003-only
+            # selector remains available for ATVV-specific callers.
+            identity.select_supported_candidate(candidates)
         except identity.NoCandidateFoundError:
             return 0 if _write({"verdict": BleDiagnosticsVerdict.NO_CANDIDATE.value}) else 1
         except identity.AmbiguousCandidateError as exc:
@@ -1900,9 +1903,13 @@ def check_selected_remote(key: str, *, cancel_event=None) -> CheckResult:
     if not key:
         return CheckResult("ble_candidate", _BLE_CANDIDATE_TITLE, CheckGroup.VOICE_BRIDGE,
                            CheckStatus.MANUAL, "请先选择要使用的设备。", "no_selection")
-    rows = remote_selection.scan_paired(cancel_event=cancel_event)
+    # An adapter change can make the paired-BLE scan report a different
+    # ContainerId for the same physical remote. Passing the saved digest lets
+    # the scan keep that identity when the device's *other* ContainerId still
+    # matches it.
+    rows = remote_selection.scan_paired(cancel_event=cancel_event, active_key=key)
     row = next((item for item in rows if item["key"] == key), None)
-    found = row is not None and row["profile"] in remote_selection.XIAOMI_PROFILES
+    found = row is not None and row["profile"] in remote_selection.KNOWN_PROFILES
     if found:
         try:
             title = f"{device_catalog.profile_for(row['profile']).display_name} 蓝牙配对"

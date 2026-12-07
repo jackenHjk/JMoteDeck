@@ -354,6 +354,12 @@ Item {
             return qsTr("等待按键授权")
         if (SettingsController.activeRemoteKey && !SettingsController.activeRemoteReady)
             return qsTr("接收尚未接入")
+        // 系统只报告「已配对」/ 没有实连证据时，按断开显示。不要拿桥接服务
+        // 的重连/连接中状态冒充系统实连（现场反馈：Windows 显示已配对，
+        // 软件却一直显示「连接中」）。
+        if (SettingsController.activeRemoteKey
+                && SettingsController.remoteOsLinkDisconnected)
+            return qsTr("未连接")
         if (SettingsController.bridgeReconnectBusy)
             return qsTr("连接中")
         if (SettingsController.bridgeLaunchPhase === "stopping")
@@ -444,6 +450,9 @@ Item {
     }
 
     function bridgeActionText() {
+        if (SettingsController.activeRemoteKey
+                && SettingsController.remoteOsLinkDisconnected)
+            return qsTr("重新连接")
         if (SettingsController.bridgeReconnectBusy)
             return qsTr("连接中…")
         if (SettingsController.bridgeLaunchBusy)
@@ -1176,14 +1185,16 @@ Item {
                         tokens: root.tokens
                         flat: true
                         text: qsTr("关于")
-                        KeyNavigation.tab: bluetoothRepairButton
+                        KeyNavigation.tab: bluetoothRepairButton.visible
+                            ? bluetoothRepairButton : launchAtLoginSwitch
                         onClicked: aboutDialog.open()
                     }
                     CompactButton {
                         id: bluetoothRepairButton
                         objectName: "bluetoothRepairButton"
                         tokens: root.tokens
-                        visible: true
+                        // 正常连接时不打扰用户；只有自动化被挡住时才出现。
+                        visible: SettingsController.bluetoothManualRepairAvailable
                         highlighted: true
                         text: SettingsController.bluetoothRepairBusy
                             ? qsTr("修复中…") : qsTr("修复连接")

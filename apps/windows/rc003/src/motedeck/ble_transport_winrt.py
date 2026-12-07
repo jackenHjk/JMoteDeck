@@ -216,8 +216,12 @@ async def discover_candidates(
 
     selector = winrt.bluetooth_le_device.get_device_selector_from_pairing_state(True)
     if with_device_keys:
+        # Both ContainerIds are device-bound. Adapters and Windows stacks can
+        # expose a different AEP id after a re-pair while the PnP id still
+        # matches the saved remote, so a selected device must be resolvable by
+        # either digest (never by name alone).
         devices = await winrt.device_information.find_all_async_aqs_filter_and_additional_properties(
-            selector, ["System.Devices.Aep.ContainerId"])
+            selector, ["System.Devices.Aep.ContainerId", "System.Devices.ContainerId"])
     else:
         devices = await winrt.device_information.find_all_async_aqs_filter(selector)
 
@@ -240,14 +244,24 @@ async def discover_candidates(
         if identity.matches_rc003_name(name):
             rc003_name_matches += 1
         key = ""
+        bound_keys: set[str] = set()
         if with_device_keys:
             from . import remote_selection
             try:
+                bound_keys = remote_selection.device_bound_keys(info)
                 key = remote_selection.candidate_key(info)
             except (remote_selection.SelectionError, OSError, TypeError, ValueError):
                 pass
+            if not key and bound_keys:
+                key = next(iter(bound_keys))
+            candidates.append(identity.RC003Candidate(
+                name=name, hardware_match=False, handle=info, device_key=key,
+                profile=identity.profile_for_name(name),
+                device_keys=frozenset(bound_keys or ({key} if key else ()))))
+            continue
         candidates.append(identity.RC003Candidate(
-            name=name, hardware_match=False, handle=info, device_key=key))
+            name=name, hardware_match=False, handle=info,
+            profile=identity.profile_for_name(name)))
 
     _logger.info(
         "paired BLE discovery: total=%d rc003_name_matches=%d "
@@ -366,14 +380,43 @@ async def select_connectable_candidate(
     enumeration order or falls back outside the requested selection.
     """
 
-    qualifying = identity.qualifying_candidates(candidates)
-    if selected_key is not None:
+    selected = selected_key is not None
+    if selected:
+        # Production always pins the user's saved device. Match any
+        # device-bound digest (AEP or PnP) and do NOT apply the legacy
+        # RC003-name filter here: a saved Chromecast remote or a remote whose
+        # advertised name changed with a new adapter must still resolve.
         from . import remote_selection
         if not remote_selection.valid_key(selected_key):
             raise identity.NoCandidateFoundError("no selected remote")
-        qualifying = [candidate for candidate in qualifying if candidate.device_key == selected_key]
-    if len(qualifying) <= 1:
-        return identity.select_single_candidate(qualifying)
+        def supported_primary_name(candidate: identity.RC003Candidate) -> bool:
+            name = candidate.name
+            return bool(
+                candidate.hardware_match
+                or identity.matches_rc003_name(name)
+                or identity.matches_rc001_name(name)
+                or identity.matches_chromecast_name(name)
+            )
+
+        qualifying = []
+        for candidate in candidates:
+            keys = candidate.device_keys or ({candidate.device_key} if candidate.device_key else ())
+            if selected_key not in keys:
+                continue
+            # A primary-key match must still look like a supported remote.
+            # An alternate (PnP/AEP) match is already device-bound and may
+            # legitimately carry an unfamiliar name after an adapter change.
+            if selected_key == candidate.device_key and not supported_primary_name(candidate):
+                continue
+            qualifying.append(candidate)
+        if not qualifying:
+            raise identity.NoCandidateFoundError("no selected remote")
+        if len(qualifying) == 1:
+            return qualifying[0]
+    else:
+        qualifying = identity.qualifying_candidates(candidates)
+        if len(qualifying) <= 1:
+            return identity.select_single_candidate(qualifying)
 
     _logger.info(
         "multiple RC003 candidates: probing ATVV voice service count=%d",

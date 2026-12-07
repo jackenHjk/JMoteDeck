@@ -30,7 +30,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import (
     audio_output,
@@ -83,6 +83,157 @@ def application_target_for_launch_text(text: object) -> str:
     return value[len(_LAUNCH_APPLICATION_PREFIX):].strip()
 
 
+# 通用「关闭应用」动作的显示文本：先选关闭方式，再决定关哪个程序。
+_CLOSE_APPLICATION_DISPLAY = "关闭应用"
+_CLOSE_APPLICATION_CURRENT_DISPLAY = "关闭当前应用"
+_CLOSE_APPLICATION_SPECIFIED_PREFIX = "关闭指定应用："
+
+
+def close_application_text(mode: object, target: object = "") -> str:
+    """返回「关闭应用」动作在界面上显示、并在存档里往返的文本。"""
+
+    if key_mapping.normalize_close_mode(mode) == key_mapping.CLOSE_MODE_CURRENT:
+        return _CLOSE_APPLICATION_CURRENT_DISPLAY
+    text = str(target or "").strip()
+    return (
+        f"{_CLOSE_APPLICATION_SPECIFIED_PREFIX}{text}"
+        if text
+        else _CLOSE_APPLICATION_DISPLAY
+    )
+
+
+def is_close_application_text(text: object) -> bool:
+    """判断一行动作文本是不是通用「关闭应用」动作。"""
+
+    value = str(text or "").strip()
+    return (
+        value == _CLOSE_APPLICATION_DISPLAY
+        or value == _CLOSE_APPLICATION_CURRENT_DISPLAY
+        or value.startswith(_CLOSE_APPLICATION_SPECIFIED_PREFIX)
+    )
+
+
+def is_close_application_choice_text(text: object) -> bool:
+    """判断是不是下拉里的「关闭应用」入口（还没选关闭方式）。"""
+
+    return str(text or "").strip() == _CLOSE_APPLICATION_DISPLAY
+
+
+def close_application_mode_for_text(text: object) -> str:
+    value = str(text or "").strip()
+    if value == _CLOSE_APPLICATION_CURRENT_DISPLAY:
+        return key_mapping.CLOSE_MODE_CURRENT
+    return key_mapping.CLOSE_MODE_SPECIFIED
+
+
+def close_application_target_for_text(text: object) -> str:
+    value = str(text or "").strip()
+    if not value.startswith(_CLOSE_APPLICATION_SPECIFIED_PREFIX):
+        return ""
+    return value[len(_CLOSE_APPLICATION_SPECIFIED_PREFIX):].strip()
+
+
+# 「切换到指定应用」：下拉里只显示入口，选中后弹窗让用户从正在运行的
+# 应用里挑一个。显示名是应用族的可读名称，真正的身份存在 action.target
+# 里；PPT 放映会追加一个「放映中」标记，但不会把文档名写进配置。
+_SWITCH_APPLICATION_DISPLAY = "切换到指定应用"
+_SWITCH_APPLICATION_PREFIX = _SWITCH_APPLICATION_DISPLAY + "："
+_SWITCH_APPLICATION_SLIDESHOW_DISPLAY = "（放映中）"
+_SWITCH_ACTIONS_BY_TEXT: Dict[str, key_mapping.ButtonAction] = {}
+
+
+def switch_application_action_text(action: key_mapping.ButtonAction) -> str:
+    label = str(action.label or "").strip() or str(action.target or "").strip()
+    text = f"{_SWITCH_APPLICATION_PREFIX}{label}" if label else _SWITCH_APPLICATION_DISPLAY
+    if key_mapping.normalize_switch_hint(action.switch_hint):
+        text += _SWITCH_APPLICATION_SLIDESHOW_DISPLAY
+    return text
+
+
+def register_switch_application_action(
+    text: str, action: key_mapping.ButtonAction
+) -> None:
+    clean = str(text or "").strip()
+    if is_switch_application_text(clean) and clean != _SWITCH_APPLICATION_DISPLAY:
+        _SWITCH_ACTIONS_BY_TEXT[clean] = action
+
+
+def switch_application_text(
+    target: object,
+    name: object = "",
+    hint: object = "",
+) -> str:
+    """Build (and register) the display text for one chosen application."""
+
+    text = str(target or "").strip()
+    if not text:
+        return _SWITCH_APPLICATION_DISPLAY
+    try:
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.SWITCH_TO_APPLICATION,
+            target=key_mapping.normalize_application_target(text),
+            label=key_mapping.normalize_application_label(name),
+            switch_hint=key_mapping.normalize_switch_hint(hint),
+        )
+        action.to_dict()
+    except (TypeError, ValueError):
+        return _SWITCH_APPLICATION_DISPLAY
+    display = switch_application_action_text(action)
+    register_switch_application_action(display, action)
+    return display
+
+
+def is_switch_application_text(text: object) -> bool:
+    value = str(text or "").strip()
+    return (
+        value == _SWITCH_APPLICATION_DISPLAY
+        or value.startswith(_SWITCH_APPLICATION_PREFIX)
+    )
+
+
+def is_switch_application_choice_text(text: object) -> bool:
+    return str(text or "").strip() == _SWITCH_APPLICATION_DISPLAY
+
+
+def switch_application_target_for_text(text: object) -> str:
+    action = switch_application_action_for_text(text)
+    return action.target if action is not None else ""
+
+
+def switch_application_hint_for_text(text: object) -> str:
+    action = switch_application_action_for_text(text)
+    return action.switch_hint if action is not None else ""
+
+
+def switch_application_action_for_text(
+    text: object,
+) -> Optional[key_mapping.ButtonAction]:
+    """Recover the exact stored identity from a mapping row's display text."""
+
+    clean = str(text or "").strip()
+    registered = _SWITCH_ACTIONS_BY_TEXT.get(clean)
+    if registered is not None:
+        return registered
+    if not clean.startswith(_SWITCH_APPLICATION_PREFIX):
+        return None
+    value = clean[len(_SWITCH_APPLICATION_PREFIX):].strip()
+    hint = ""
+    if value.endswith(_SWITCH_APPLICATION_SLIDESHOW_DISPLAY):
+        value = value[: -len(_SWITCH_APPLICATION_SLIDESHOW_DISPLAY)].strip()
+        hint = key_mapping.SWITCH_HINT_SLIDESHOW
+    if not value:
+        return None
+    try:
+        return key_mapping.ButtonAction(
+            key_mapping.ActionKind.SWITCH_TO_APPLICATION,
+            target=key_mapping.normalize_application_target(value),
+            label=value,
+            switch_hint=hint,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
 # Reference action names map to semantic values.  The Windows implementation
 # is intentionally behind these values; the dropdown must never turn
 # ``方向上`` back into a generic ``key_combo`` just because the platform uses
@@ -98,6 +249,7 @@ _REFERENCE_ACTION_LABELS: Dict[key_mapping.ActionKind, str] = {
     key_mapping.ActionKind.SHOW_DESKTOP: "显示桌面",
     key_mapping.ActionKind.CONTEXT_MENU: "右键菜单",
     key_mapping.ActionKind.APP_SWITCHER: "应用切换",
+    key_mapping.ActionKind.SWITCH_TO_APPLICATION: _SWITCH_APPLICATION_DISPLAY,
     key_mapping.ActionKind.SYSTEM_VOLUME_UP: "系统音量 +",
     key_mapping.ActionKind.SYSTEM_VOLUME_DOWN: "系统音量 −",
     key_mapping.ActionKind.SYSTEM_VOLUME_MUTE: "系统静音",
@@ -123,6 +275,9 @@ _REFERENCE_ACTION_LABELS: Dict[key_mapping.ActionKind, str] = {
     key_mapping.ActionKind.OPEN_CHROME: "打开 Chrome",
     key_mapping.ActionKind.OPEN_EDGE: "打开 Edge",
     key_mapping.ActionKind.OPEN_ZED: "打开 Zed",
+    key_mapping.ActionKind.FOCUS_INPUT: "聚焦输入框",
+    key_mapping.ActionKind.COMPOSITE: "组合动作",
+    key_mapping.ActionKind.MOUSE_MACRO: "录制鼠标路径",
 }
 _REFERENCE_ACTION_KINDS_BY_LABEL: Dict[str, key_mapping.ActionKind] = {
     label: action_kind for action_kind, label in _REFERENCE_ACTION_LABELS.items()
@@ -171,14 +326,14 @@ ACTION_OPTION_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     (
         "系统与媒体",
         (
-            "显示桌面", "应用切换", "系统音量 +", "系统音量 −",
-            "系统静音", "播放 / 暂停",
+            "显示桌面", "应用切换", _SWITCH_APPLICATION_DISPLAY,
+            "系统音量 +", "系统音量 −", "系统静音", "播放 / 暂停",
         ),
     ),
     ("语音", ("语音模式切换",)),
-    # 只有一个通用入口：具体启动哪个程序在按键弹窗里用「选择应用」指定。
-    ("应用", (_LAUNCH_APPLICATION_DISPLAY,)),
-    ("其他", ("禁用",)),
+    # 通用入口：具体启动哪个程序在按键弹窗里用「选择应用」指定。
+    ("应用", (_LAUNCH_APPLICATION_DISPLAY, _CLOSE_APPLICATION_DISPLAY)),
+    ("其他", ("聚焦输入框", "组合动作", "录制鼠标路径", "禁用")),
 )
 
 _PRESET_KEY_COMBOS = tuple(
@@ -412,6 +567,24 @@ def _action_to_display(action: key_mapping.ButtonAction) -> str:
         return " · ".join(part for part in (action.device, action.op) if part)
     if action.kind == key_mapping.ActionKind.OPEN_APPLICATION:
         return application_launch_text(action.target)
+    if action.kind == key_mapping.ActionKind.CLOSE_APPLICATION:
+        return close_application_text(action.close_mode, action.target)
+    if action.kind == key_mapping.ActionKind.SWITCH_TO_APPLICATION:
+        text = switch_application_action_text(action)
+        register_switch_application_action(text, action)
+        return text
+    if action.kind == key_mapping.ActionKind.COMPOSITE:
+        text = composite_action_text(action.steps, action.composite_name)
+        register_composite_steps(text, action.steps, action.composite_name)
+        return text
+    if action.kind == key_mapping.ActionKind.FOCUS_INPUT:
+        text = focus_action_text(action)
+        register_focus_action(text, action)
+        return text
+    if action.kind == key_mapping.ActionKind.MOUSE_MACRO:
+        text = mouse_macro_action_text(action)
+        register_mouse_macro_action(text, action)
+        return text
     reference_label = _REFERENCE_ACTION_LABELS.get(action.kind)
     if reference_label is not None:
         return reference_label
@@ -421,6 +594,241 @@ def _action_to_display(action: key_mapping.ButtonAction) -> str:
     if legacy_action is not None:
         return _REFERENCE_ACTION_LABELS[legacy_action.kind]
     return "+".join(action.keys)
+
+
+COMPOSITE_DISPLAY_PREFIX = "组合动作："
+_MAX_COMPOSITE_TEXT_LENGTH = 300
+
+# 组合动作在按键页里用一行文字展示（「组合动作：打开应用 → 聚焦输入框」），
+# 真正的子动作列表按这行文字登记在这里。加载配置时由 _action_to_display
+# 自动登记，用户新编辑的组合动作在确认时登记，保存时再按文字取回。
+_COMPOSITE_STEPS_BY_TEXT: Dict[str, Tuple[key_mapping.ButtonAction, ...]] = {}
+_COMPOSITE_NAMES_BY_TEXT: Dict[str, str] = {}
+
+
+def composite_action_text(
+    steps: Sequence[key_mapping.ButtonAction], name: object = ""
+) -> str:
+    clean_name = str(name or "").strip()
+    if clean_name:
+        try:
+            clean_name = key_mapping.normalize_composite_name(clean_name)
+        except ValueError:
+            clean_name = clean_name[:key_mapping.MAX_COMPOSITE_NAME_LENGTH]
+        return (COMPOSITE_DISPLAY_PREFIX + clean_name)[:_MAX_COMPOSITE_TEXT_LENGTH]
+    parts = [_action_to_display(step) for step in steps]
+    return (COMPOSITE_DISPLAY_PREFIX + " → ".join(parts))[:_MAX_COMPOSITE_TEXT_LENGTH]
+
+
+def register_composite_steps(
+    text: str, steps: Sequence[key_mapping.ButtonAction], name: object = ""
+) -> None:
+    clean = str(text or "").strip()
+    if not clean.startswith(COMPOSITE_DISPLAY_PREFIX):
+        return
+    clean_name = str(name or "").strip()
+    if clean_name:
+        try:
+            clean_name = key_mapping.normalize_composite_name(clean_name)
+        except ValueError:
+            clean_name = ""
+    _COMPOSITE_STEPS_BY_TEXT[clean] = tuple(steps)
+    _COMPOSITE_NAMES_BY_TEXT[clean] = clean_name
+
+
+def composite_steps_for_text(
+    text: str,
+) -> Tuple[key_mapping.ButtonAction, ...]:
+    return _COMPOSITE_STEPS_BY_TEXT.get(str(text or "").strip(), ())
+
+
+def composite_name_for_text(text: object) -> str:
+    return _COMPOSITE_NAMES_BY_TEXT.get(str(text or "").strip(), "")
+
+
+def composite_registry_items() -> Tuple[Tuple[str, Tuple[key_mapping.ButtonAction, ...]], ...]:
+    """当前进程里已登记的组合动作（显示文本 → 子动作），供界面列出复用。"""
+    return tuple(_COMPOSITE_STEPS_BY_TEXT.items())
+
+
+def rename_mouse_macro_in_composites(old_name: str, new_name: str) -> Dict[str, str]:
+    """鼠标路径改名后，同步所有已登记组合动作里的内嵌名称。
+
+    组合动作保存的是子动作快照，不会按名称引用注册表；在这里重建快照并
+    按新的显示文本重新登记，返回 {旧显示文本: 新显示文本} 供界面换字。
+    """
+    old = str(old_name or "").strip()
+    new = str(new_name or "").strip()
+    if not old or not new or old == new:
+        return {}
+
+    def rewritten(step: key_mapping.ButtonAction) -> key_mapping.ButtonAction:
+        if step.kind == key_mapping.ActionKind.MOUSE_MACRO:
+            if step.mouse_name == old:
+                return replace(step, mouse_name=new)
+            return step
+        if step.kind == key_mapping.ActionKind.COMPOSITE:
+            return replace(
+                step, steps=tuple(rewritten(child) for child in step.steps)
+            )
+        return step
+
+    renamed: Dict[str, str] = {}
+    for old_text, steps in list(_COMPOSITE_STEPS_BY_TEXT.items()):
+        next_steps = tuple(rewritten(step) for step in steps)
+        if next_steps == steps:
+            continue
+        name = composite_name_for_text(old_text)
+        new_text = composite_action_text(next_steps, name)
+        register_composite_steps(new_text, next_steps, name)
+        renamed[old_text] = new_text
+    return renamed
+
+
+def is_composite_action_text(text: object) -> bool:
+    clean = str(text or "").strip()
+    return clean == _REFERENCE_ACTION_LABELS[
+        key_mapping.ActionKind.COMPOSITE
+    ] or clean.startswith(COMPOSITE_DISPLAY_PREFIX)
+
+
+def is_focus_input_action_text(text: object) -> bool:
+    return str(text or "").strip().startswith(
+        _REFERENCE_ACTION_LABELS[key_mapping.ActionKind.FOCUS_INPUT]
+    )
+
+
+_FOCUS_ACTIONS_BY_TEXT: Dict[str, key_mapping.ButtonAction] = {}
+
+
+def focus_action_text(action: key_mapping.ButtonAction) -> str:
+    label = _REFERENCE_ACTION_LABELS[key_mapping.ActionKind.FOCUS_INPUT]
+    mode = key_mapping.normalize_focus_mode(action.focus_mode)
+    if mode == key_mapping.FOCUS_MODE_ELEMENT:
+        return f"{label}（学习输入框）"
+    if mode == key_mapping.FOCUS_MODE_SHORTCUT:
+        keys = "+".join(action.focus_keys)
+        return f"{label}（快捷键 {keys}）"
+    if mode == key_mapping.FOCUS_MODE_POINT:
+        x = round(float(action.focus_point[0]) * 100)
+        y = round(float(action.focus_point[1]) * 100)
+        return f"{label}（记录位置 {x}%, {y}%）"
+    return label
+
+
+def register_focus_action(text: str, action: key_mapping.ButtonAction) -> None:
+    clean = str(text or "").strip()
+    if clean.startswith(_REFERENCE_ACTION_LABELS[key_mapping.ActionKind.FOCUS_INPUT]):
+        _FOCUS_ACTIONS_BY_TEXT[clean] = action
+
+
+def focus_action_for_text(text: str) -> Optional[key_mapping.ButtonAction]:
+    return _FOCUS_ACTIONS_BY_TEXT.get(str(text or "").strip())
+
+
+MOUSE_MACRO_DISPLAY_PREFIX = "录制鼠标路径："
+_MOUSE_MACRO_ACTIONS_BY_TEXT: Dict[str, key_mapping.ButtonAction] = {}
+
+
+def mouse_macro_action_text(action: key_mapping.ButtonAction) -> str:
+    """按键页里的录制路径文本；有名称时直接显示用户设置的操作名称。"""
+    name = str(getattr(action, "mouse_name", "") or "").strip()
+    if name:
+        return MOUSE_MACRO_DISPLAY_PREFIX + name
+    steps = tuple(action.mouse_steps)
+    counts = {kind: 0 for kind in ("move", "click", "delay")}
+    for step in steps:
+        kind = step[0] if isinstance(step, (list, tuple)) and len(step) == 5 else "move"
+        if kind in counts:
+            counts[kind] += 1
+    parts = []
+    if counts["move"]:
+        parts.append("移动 %d" % counts["move"])
+    if counts["click"]:
+        parts.append("点击 %d" % counts["click"])
+    if counts["delay"]:
+        parts.append("延时 %d" % counts["delay"])
+    return MOUSE_MACRO_DISPLAY_PREFIX + (" · ".join(parts) or "空")
+
+
+def mouse_macro_name_for_text(text: object) -> str:
+    """从按钮动作文本里取出用户设置的操作名称；旧摘要文本返回空串。"""
+    clean = str(text or "").strip()
+    if not clean.startswith(MOUSE_MACRO_DISPLAY_PREFIX):
+        return ""
+    name = clean[len(MOUSE_MACRO_DISPLAY_PREFIX):].strip()
+    if name == "空" or name.startswith(("移动 ", "点击 ", "延时 ")):
+        return ""
+    return name
+
+
+def mouse_macro_card_display_text(text: object) -> str:
+    """按键卡片显示名：去掉内部前缀，只露出用户录制的名称。"""
+    clean = str(text or "").strip()
+    name = mouse_macro_name_for_text(clean)
+    if name:
+        return name
+    if clean.startswith(MOUSE_MACRO_DISPLAY_PREFIX):
+        return clean[len(MOUSE_MACRO_DISPLAY_PREFIX):].strip() or clean
+    return clean
+
+
+def register_mouse_macro_action(
+    text: str, action: key_mapping.ButtonAction
+) -> None:
+    clean = str(text or "").strip()
+    if clean.startswith(MOUSE_MACRO_DISPLAY_PREFIX):
+        _MOUSE_MACRO_ACTIONS_BY_TEXT[clean] = action
+
+
+def mouse_macro_action_for_text(text: str) -> Optional[key_mapping.ButtonAction]:
+    return _MOUSE_MACRO_ACTIONS_BY_TEXT.get(str(text or "").strip())
+
+
+def mouse_macro_registry_items() -> Tuple[Tuple[str, key_mapping.ButtonAction], ...]:
+    """当前进程里已登记的鼠标路径（显示文本 → 动作），供界面列出复用。"""
+    return tuple(_MOUSE_MACRO_ACTIONS_BY_TEXT.items())
+
+
+def is_mouse_macro_action_text(text: object) -> bool:
+    clean = str(text or "").strip()
+    return clean == _REFERENCE_ACTION_LABELS[
+        key_mapping.ActionKind.MOUSE_MACRO
+    ] or clean.startswith(MOUSE_MACRO_DISPLAY_PREFIX)
+
+
+# 「组合动作」弹窗里可添加的子动作。param 告诉界面这一项还要不要额外
+# 输入：application = 启动程序名/路径，switch_application = 从运行中的程序里
+# 选择切换目标，hotkey = 快捷键，none = 直接可用。
+COMPOSITE_STEP_CATALOG: Tuple[Tuple[str, str, str], ...] = (
+    (key_mapping.ActionKind.OPEN_APPLICATION.value, _LAUNCH_APPLICATION_DISPLAY, "application"),
+    (key_mapping.ActionKind.SWITCH_TO_APPLICATION.value, _SWITCH_APPLICATION_DISPLAY, "switch_application"),
+    (key_mapping.ActionKind.CLOSE_APPLICATION.value, _CLOSE_APPLICATION_DISPLAY, "close"),
+    (key_mapping.ActionKind.FOCUS_INPUT.value, "聚焦输入框", "none"),
+    (key_mapping.ActionKind.KEY_COMBO.value, "快捷键", "hotkey"),
+    (key_mapping.ActionKind.SHOW_DESKTOP.value, "显示桌面", "none"),
+    (key_mapping.ActionKind.APP_SWITCHER.value, "应用切换", "none"),
+    (key_mapping.ActionKind.CONTEXT_MENU.value, "右键菜单", "none"),
+    (key_mapping.ActionKind.SYSTEM_VOLUME_UP.value, "系统音量 +", "none"),
+    (key_mapping.ActionKind.SYSTEM_VOLUME_DOWN.value, "系统音量 −", "none"),
+    (key_mapping.ActionKind.SYSTEM_VOLUME_MUTE.value, "系统静音", "none"),
+    (key_mapping.ActionKind.PLAY_PAUSE.value, "播放 / 暂停", "none"),
+    (key_mapping.ActionKind.ESCAPE.value, "Escape", "none"),
+    (key_mapping.ActionKind.RETURN.value, "回车", "none"),
+    (key_mapping.ActionKind.DELETE_BACKWARD.value, "退格", "none"),
+    (key_mapping.ActionKind.ARROW_UP.value, "方向上", "none"),
+    (key_mapping.ActionKind.ARROW_DOWN.value, "方向下", "none"),
+    (key_mapping.ActionKind.ARROW_LEFT.value, "方向左", "none"),
+    (key_mapping.ActionKind.ARROW_RIGHT.value, "方向右", "none"),
+    (key_mapping.ActionKind.MOUSE_LEFT_CLICK.value, "鼠标左键单击", "none"),
+    (key_mapping.ActionKind.MOUSE_RIGHT_CLICK.value, "鼠标右键单击", "none"),
+    (key_mapping.ActionKind.MOUSE_MIDDLE_CLICK.value, "鼠标中键单击", "none"),
+    (key_mapping.ActionKind.MOUSE_MACRO.value, "录制鼠标路径", "mouse_macro"),
+)
+
+
+def composite_step_catalog() -> Tuple[Tuple[str, str, str], ...]:
+    return COMPOSITE_STEP_CATALOG
 
 
 def normalize_mapping_hotkey_text(text: str) -> str:
@@ -475,6 +883,49 @@ def _display_to_action(text: str) -> key_mapping.ButtonAction:
             key_mapping.ActionKind.OPEN_APPLICATION,
             target=application_target_for_launch_text(text),
         )
+    if is_close_application_text(text):
+        mode = close_application_mode_for_text(text)
+        return key_mapping.ButtonAction(
+            key_mapping.ActionKind.CLOSE_APPLICATION,
+            close_mode=mode,
+            target=(
+                close_application_target_for_text(text)
+                if mode == key_mapping.CLOSE_MODE_SPECIFIED
+                else ""
+            ),
+        )
+    if is_switch_application_text(text):
+        if text == _SWITCH_APPLICATION_DISPLAY:
+            raise hotkey.HotkeyParseError("请先选择要切换到的应用程序")
+        action = switch_application_action_for_text(text)
+        if action is None:
+            raise hotkey.HotkeyParseError("切换应用配置已失效，请重新选择")
+        return action
+    if text == _REFERENCE_ACTION_LABELS[key_mapping.ActionKind.COMPOSITE]:
+        raise hotkey.HotkeyParseError("请先编辑组合动作，添加要执行的动作")
+    if is_composite_action_text(text):
+        steps = composite_steps_for_text(text)
+        if not steps:
+            raise hotkey.HotkeyParseError("组合动作配置已失效，请重新编辑")
+        return key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=steps,
+            composite_name=composite_name_for_text(text),
+        )
+    if text == _REFERENCE_ACTION_LABELS[key_mapping.ActionKind.MOUSE_MACRO]:
+        raise hotkey.HotkeyParseError("请先录制鼠标路径")
+    if is_mouse_macro_action_text(text):
+        action = mouse_macro_action_for_text(text)
+        if action is None:
+            raise hotkey.HotkeyParseError("录制鼠标路径配置已失效，请重新录制")
+        return action
+    if is_focus_input_action_text(text) and text != _REFERENCE_ACTION_LABELS[
+        key_mapping.ActionKind.FOCUS_INPUT
+    ]:
+        action = focus_action_for_text(text)
+        if action is None:
+            raise hotkey.HotkeyParseError("聚焦输入框配置已失效，请重新编辑")
+        return action
     reference_kind = _REFERENCE_ACTION_KINDS_BY_LABEL.get(text)
     if reference_kind is None:
         reference_kind = _LEGACY_REFERENCE_ACTION_KINDS_BY_LABEL.get(text)
@@ -623,6 +1074,29 @@ def _validated_button_action(
     ):
         raise SettingsValidationError(
             button_id, f"{trigger_label}：请先选择要启动的应用程序"
+        )
+    if (
+        action.kind == key_mapping.ActionKind.CLOSE_APPLICATION
+        and action.close_mode == key_mapping.CLOSE_MODE_SPECIFIED
+        and not action.target
+    ):
+        raise SettingsValidationError(
+            button_id, f"{trigger_label}：请先选择要关闭的应用程序"
+        )
+    if (
+        action.kind == key_mapping.ActionKind.SWITCH_TO_APPLICATION
+        and not action.target
+    ):
+        raise SettingsValidationError(
+            button_id, f"{trigger_label}：请先选择要切换到的应用程序"
+        )
+    if action.kind == key_mapping.ActionKind.COMPOSITE and not action.steps:
+        raise SettingsValidationError(
+            button_id, f"{trigger_label}：请先添加组合动作要执行的动作"
+        )
+    if action.kind == key_mapping.ActionKind.MOUSE_MACRO and not action.mouse_steps:
+        raise SettingsValidationError(
+            button_id, f"{trigger_label}：请先录制鼠标路径"
         )
     if key_mapping.is_voice_action(action):
         if trigger != key_mapping.ButtonTrigger.SINGLE_CLICK.value:
@@ -1080,6 +1554,28 @@ def describe_log_open_result(result: logging_setup.LogOpenResult) -> str:
     return f"无法打开日志目录（{result.error}）：{result.location.directory}"
 
 
+def _warm_hid_symbols() -> None:
+    """后台预取蓝牙驱动符号，避免第一次启动谷歌遥控器服务时联网等待。
+
+    预取写进所有进程共用的符号缓存；真正启动接收服务时（可能在另一个子
+    进程里）直接命中，不再重复下载。失败不影响任何功能。
+    """
+    import sys
+    import threading
+
+    if sys.platform != "win32":
+        return
+
+    def _run() -> None:
+        try:
+            from . import chromecast_hid_tap_windows
+            chromecast_hid_tap_windows.prefetch_symbols()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="hid-symbol-prefetch", daemon=True).start()
+
+
 def main(*, start_hidden: bool = False, start_bridge: bool = False) -> None:
     """Launches the Qt Quick/QML settings window (XRBM-030). Imports
     ``qt_settings_app`` lazily so importing THIS module (e.g. from
@@ -1091,6 +1587,7 @@ def main(*, start_hidden: bool = False, start_bridge: bool = False) -> None:
 
     from . import qt_settings_app
 
+    _warm_hid_symbols()
     qt_settings_app.run_settings_window(
         start_hidden=start_hidden,
         start_bridge=start_bridge,

@@ -6,13 +6,17 @@ import subprocess
 import os
 import sys
 import contextlib
+import time
 import unittest
 import uuid
+import types
 from types import SimpleNamespace
 from unittest import mock
 
 from motedeck import (
     audio_output,
+    ble_advertisement_watcher,
+    ble_connection_monitor,
     ble_transport_winrt,
     bluetooth_repair,
     config,
@@ -20,7 +24,9 @@ from motedeck import (
     hid_identity,
     identity,
     pairing_autofix,
+    qt_settings_controller as settings_controller,
     remote_selection as selection,
+    remote_settings,
 )
 
 A = selection.container_key("11111111-1111-4111-8111-111111111111")
@@ -55,6 +61,34 @@ class SelectionContractTests(unittest.TestCase):
                 selection.add_device(selection.empty_selection(), rows[B])
             saved = selection.add_device(selection.empty_selection(), rows[A])
             self.assertEqual(saved["devices"], [{"key": A, "profile": "xiaomi-rc001"}])
+
+    def test_adapter_change_keeps_saved_identity_when_pnp_container_matches(self):
+        # 新适配器让已配对 BLE 记录换了 AEP ContainerId；旧绑定仍是 PnP
+        # ContainerId。列表必须把同一台设备按旧 key 显示，绝不能当成新设备。
+        new_aep = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        old_pnp = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        saved = selection.container_key(old_pnp)
+        device = SimpleNamespace(
+            name="Chromecast Remote", id="device-adapter-change",
+            properties={"System.Devices.Aep.ContainerId": new_aep,
+                        "System.Devices.ContainerId": old_pnp})
+        winrt = SimpleNamespace(
+            bluetooth_le_device=SimpleNamespace(
+                get_device_selector_from_pairing_state=mock.Mock(return_value="paired")),
+            device_information=SimpleNamespace(
+                find_all_async_aqs_filter_and_additional_properties=mock.AsyncMock(
+                    return_value=[device])))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                ble_transport_winrt, "_import_winrt", return_value=winrt):
+            path = Path(directory) / "scan.json"
+            self.assertEqual(selection.scan_main([str(path), saved]), 0)
+            rows = selection._read_scan_result(str(path), 0)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["key"], saved)
+        self.assertEqual(rows[0]["profile"], selection.CHROMECAST_PROFILE)
+        self.assertNotIn(new_aep, json.dumps(rows))
+        self.assertNotIn(old_pnp, json.dumps(rows))
 
     def test_old_config_requires_explicit_choice_without_touching_mappings(self):
         self.assertEqual(selection.active_key(config.default_config()), "")
@@ -1217,6 +1251,141 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             self._link(controller, value)
             controller.runAutomaticMaintenance(restart_needed)
 
+    def test_remote_return_auto_starts_a_stopped_service(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        controller._refresh_bridge_status = lambda: False
+        controller._idle_remote_monitor = SimpleNamespace(
+            _selected_key=A,
+            snapshot=lambda: {A: {"connected": True}},
+            stop=lambda: None,
+        )
+        with mock.patch.object(controller, "startBridge") as start:
+            controller.runAutomaticMaintenance(False)
+        start.assert_called_once_with()
+
+    def test_manual_stop_is_not_overridden_while_remote_stays_linked(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        controller._refresh_bridge_status = lambda: False
+        controller._bridge_stopped_by_user = True
+        controller._idle_remote_monitor = SimpleNamespace(
+            _selected_key=A,
+            snapshot=lambda: {A: {"connected": True}},
+            stop=lambda: None,
+        )
+        with mock.patch.object(controller, "startBridge") as start:
+            controller.runAutomaticMaintenance(False)
+        start.assert_not_called()
+
+    def test_idle_monitor_rearms_after_remote_leaves(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        controller._refresh_bridge_status = lambda: False
+        controller._idle_remote_monitor = SimpleNamespace(
+            _selected_key=A,
+            snapshot=lambda: {A: {"connected": False}},
+            stop=lambda: None,
+        )
+        controller._bridge_stopped_by_user = True
+        with mock.patch.object(controller, "startBridge"):
+            controller.runAutomaticMaintenance(False)
+        self.assertFalse(controller._bridge_stopped_by_user)
+
+    def test_idle_monitor_is_owned_by_settings_while_service_is_stopped(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        controller._refresh_bridge_status = lambda: False
+        fake_monitor = mock.MagicMock()
+        fake_monitor.start.return_value = True
+        fake_monitor._selected_key = A
+        with mock.patch.object(
+            ble_connection_monitor, "RemoteConnectionMonitor",
+            return_value=fake_monitor,
+        ) as factory:
+            controller.runAutomaticMaintenance(False)
+        factory.assert_called_once()
+        self.assertIs(controller._idle_remote_monitor, fake_monitor)
+        fake_monitor.start.assert_called_once_with()
+        controller._set_bridge_running(True)
+        fake_monitor.stop.assert_called_once_with()
+        self.assertIsNone(controller._idle_remote_monitor)
+
+    def test_long_offline_auto_restores_stopped_service_without_remote_event(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        controller._refresh_bridge_status = lambda: False
+        controller._bridge_desired_running = True
+        controller._set_bridge_launch_phase("failed")
+        controller._idle_remote_monitor = SimpleNamespace(
+            _selected_key=A,
+            running=True,
+            snapshot=lambda: {A: {"connected": False}},
+            stop=lambda: None,
+        )
+        with mock.patch.object(controller, "startBridge") as start:
+            controller.runAutomaticMaintenance(False)
+        start.assert_called_once_with()
+        self.assertGreater(controller._auto_restore_last_at, 0.0)
+
+    def test_explicit_stop_keeps_service_down_without_remote_event(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        controller._refresh_bridge_status = lambda: False
+        controller._bridge_desired_running = False
+        controller._bridge_stopped_by_user = True
+        controller._idle_remote_monitor = SimpleNamespace(
+            _selected_key=A,
+            running=True,
+            snapshot=lambda: {A: {"connected": False}},
+            stop=lambda: None,
+        )
+        with mock.patch.object(controller, "startBridge") as start:
+            controller.runAutomaticMaintenance(False)
+        start.assert_not_called()
+
+    def test_dead_advertisement_watcher_is_revived(self):
+        controller = self._controller(connected=False)
+        controller._advertisement_watcher_enabled = True
+        old = mock.MagicMock()
+        old.running = False
+        new = mock.MagicMock()
+        new.running = True
+        new.start.return_value = True
+        controller._advertisement_watcher = old
+        with mock.patch.object(
+            ble_advertisement_watcher, "AdvertisementWatcher",
+            return_value=new,
+        ) as factory:
+            controller._sync_advertisement_watcher()
+        factory.assert_called_once()
+        old.stop.assert_called_once_with()
+        new.start.assert_called_once_with()
+        self.assertIs(controller._advertisement_watcher, new)
+
+    def test_dead_idle_remote_monitor_is_revived(self):
+        controller = self._controller(connected=False)
+        controller._set_bridge_running(False)
+        old = mock.MagicMock()
+        old._selected_key = A
+        old.running = False
+        old.snapshot.return_value = {A: {"connected": False}}
+        new = mock.MagicMock()
+        new._selected_key = A
+        new.running = True
+        new.snapshot.return_value = {A: {"connected": False}}
+        new.start.return_value = True
+        controller._idle_remote_monitor = old
+        with mock.patch.object(
+            ble_connection_monitor, "RemoteConnectionMonitor",
+            return_value=new,
+        ) as factory:
+            controller._sync_idle_remote_monitor()
+        factory.assert_called_once()
+        old.stop.assert_called_once_with()
+        new.start.assert_called_once_with()
+        self.assertIs(controller._idle_remote_monitor, new)
+
     def test_healthy_service_never_touches_pairing_or_restarts(self):
         controller = self._controller()
         with mock.patch.object(controller, "_begin_bridge_restart") as restart, \
@@ -1533,6 +1702,7 @@ class AutomaticMaintenanceTests(unittest.TestCase):
 
     def test_repair_failure_before_the_unpair_does_not_restart(self):
         controller = self._controller()
+        controller._remote_battery_level = 90
         with mock.patch(
             "motedeck.qt_settings_controller.QTimer.singleShot"
         ) as single_shot:
@@ -1543,6 +1713,415 @@ class AutomaticMaintenanceTests(unittest.TestCase):
                 True,
             ))
         single_shot.assert_not_called()
+
+    def test_no_advertisement_does_not_restart_or_count_as_a_failure(self):
+        # 扫描优先：未发现广播时配对没动，电量正常就不必重启服务，
+        # 也不能计入连续失败去退避到 60 分钟。
+        controller = self._controller()
+        controller._remote_battery_level = 90
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot, mock.patch.object(
+            controller, "openBluetoothSettings"
+        ) as opener:
+            controller._on_remote_repair_ready((
+                A, True,
+                {"ok": False, "stage": "no_advertisement",
+                 "detail": "未发现遥控器广播，Windows 配对保持不变。"},
+                True,
+            ))
+        single_shot.assert_not_called()
+        opener.assert_not_called()
+        self.assertEqual(
+            controller.bluetoothStateText, "未发现遥控器广播，配对未改动")
+        self.assertFalse(controller.bluetoothRepairNeeded)
+        self.assertNotIn("重新添加", controller.remoteSelectionMessage)
+        self.assertNotIn("服务已重新启动", controller.remoteSelectionMessage)
+        row = controller._autofix_state["devices"][A]
+        self.assertEqual(row["consecutive_failures"], 0)
+
+    def test_no_op_manual_repair_never_starts_the_15_minute_cooldown(self):
+        # 2026-11-20 field log: four manual clicks ended in no_advertisement /
+        # unpair_failed; every one of them started a 15-minute cooldown and
+        # blocked the automatic path. No Windows pairing was changed.
+        controller = self._controller()
+        controller._remote_battery_level = 90
+        for stage in ("no_advertisement", "unpair_failed"):
+            with self.subTest(stage=stage):
+                controller._autofix_state = pairing_autofix.empty_state()
+                pairing_autofix.mark_previously_connected(
+                    controller._autofix_state, A)
+                controller._on_remote_repair_ready((
+                    A, True,
+                    {"ok": False, "stage": stage, "detail": "配对未改动"},
+                    False,
+                ))
+                row = controller._autofix_state["devices"][A]
+                self.assertEqual(row["last_repair_at"], 0.0)
+                self.assertGreater(row["last_attempt_at"], 0.0)
+                self.assertEqual(row["consecutive_failures"], 0)
+                self.assertEqual(
+                    pairing_autofix.repair_gate(
+                        controller._autofix_state, A,
+                        now=row["last_attempt_at"] + 1),
+                    "retry_cooldown",
+                )
+
+    def test_persistent_mismatch_triggers_after_a_service_restart(self):
+        controller = self._controller()
+        pairing_autofix.observe_identity_mismatch(
+            controller._autofix_state, A, True,
+            now=time.time() - pairing_autofix.BROKEN_PERSIST_SECONDS - 1)
+        controller._pairing_broken_polls = 0
+        controller._raw_input_state = "chromecast_source_unconfirmed"
+        patch, _ = self._repair_probe(controller)
+        with patch as repair:
+            controller.runAutomaticMaintenance(True)
+        repair.assert_called_once()
+
+    def test_reconnect_automatically_restarts_the_bridge(self):
+        controller = self._controller()
+        controller._automatic_restart_allowed = lambda now: True
+        controller._remote_connected_at = time.time()
+        controller._handled_connected_at = None
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot, mock.patch.object(
+            controller, "_log_pairing_repair"
+        ) as log:
+            controller.runAutomaticMaintenance(True)
+        single_shot.assert_called_once()
+        log.assert_any_call("reconnect", "restart")
+        self.assertGreater(controller._repair_followup_until, time.time())
+
+    def test_same_reconnect_is_not_handled_twice(self):
+        controller = self._controller()
+        controller._automatic_restart_allowed = lambda now: True
+        stamp = time.time()
+        controller._remote_connected_at = stamp
+        controller._handled_connected_at = stamp
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot:
+            for _ in range(3):
+                # No separate device-page restart action here: this case only
+                # checks that the same AEP reconnect stamp is not reprocessed.
+                controller.runAutomaticMaintenance(False)
+        single_shot.assert_not_called()
+
+    def test_aep_disconnect_clears_stale_connected_and_battery(self):
+        controller = self._controller()
+        controller._set_bridge_connected(True)
+        controller._remote_battery_level = 88
+        fake_status = {
+            "devices": {
+                A: {"connected": False, "present": True, "signal": None,
+                    "connected_at": None},
+            },
+        }
+        with mock.patch.object(
+            bluetooth_repair, "repair_paired"
+        ), mock.patch.object(
+            ble_connection_monitor, "read_status", return_value=fake_status
+        ):
+            type(controller)._refresh_remote_connection_states(controller)
+        self.assertFalse(controller.bridgeConnected)
+        self.assertIsNone(controller._remote_battery_level)
+
+    def test_fresh_unreadable_link_state_is_not_shown_as_connected(self):
+        # 现场日志：系统显示「已配对」，状态文件里 connected=null。新鲜的
+        # null 不能冒充「已连接 / 连接中」，必须按断开纠正徽章和电量。
+        controller = self._controller()
+        controller._set_bridge_connected(True)
+        controller._remote_battery_level = 77
+        fake_status = {
+            "devices": {
+                A: {"connected": None, "present": True, "signal": None,
+                    "connected_at": None},
+            },
+        }
+        with mock.patch.object(
+            ble_connection_monitor, "read_status", return_value=fake_status
+        ):
+            type(controller)._refresh_remote_connection_states(controller)
+        self.assertTrue(controller.remoteOsLinkDisconnected)
+        self.assertFalse(controller.bridgeConnected)
+        self.assertIsNone(controller._remote_battery_level)
+
+    def test_no_monitor_observation_does_not_claim_disconnect(self):
+        # 监视器没在跑（空状态 / 文件过期）时不能把正常连接误判成断开。
+        controller = self._controller()
+        controller._set_bridge_connected(True)
+        with mock.patch.object(
+            ble_connection_monitor, "read_status", return_value=None
+        ):
+            type(controller)._refresh_remote_connection_states(controller)
+        self.assertFalse(controller.remoteOsLinkDisconnected)
+        self.assertTrue(controller.bridgeConnected)
+
+    def test_stale_bridge_state_cannot_resurrect_connected_chip(self):
+        controller = self._controller()
+        controller._aep_disconnected = True
+        controller._set_bridge_connected(True)
+        self.assertFalse(controller.bridgeConnected)
+        controller._aep_disconnected = False
+        controller._set_bridge_connected(True)
+        self.assertTrue(controller.bridgeConnected)
+
+    def test_signal_gauge_uses_real_value_and_hides_without_one(self):
+        controller = self._controller()
+        controller._remote_signal_strength = 68
+        self.assertEqual(controller.remoteSignalStrength, 68)
+        # No fabricated link-quality fallback: without a real AEP reading the
+        # gauge is hidden so battery telemetry cannot masquerade as signal.
+        controller._remote_signal_strength = None
+        controller._remote_battery_level = 90
+        self.assertEqual(controller.remoteSignalStrength, -1)
+        controller._remote_battery_level = None
+        self.assertEqual(controller.remoteSignalStrength, -1)
+
+    def test_manual_repair_button_only_when_automation_is_blocked(self):
+        controller = self._controller()
+        controller._bluetooth_repair_needed = False
+        self.assertFalse(controller.bluetoothManualRepairAvailable)
+        controller._bluetooth_repair_needed = True
+        controller._autofix_state = pairing_autofix.empty_state()
+        pairing_autofix.record_repair(controller._autofix_state, A, ok=True)
+        # Successful repair starts a cooldown; automation cannot act again.
+        self.assertTrue(controller.bluetoothManualRepairAvailable)
+
+    def test_remote_user_profiles_follow_paired_devices(self):
+        controller = self._controller()
+        self.assertTrue(controller.autoSwitchRemoteUser)
+        rows = controller.remoteUserProfiles
+        self.assertTrue(any(row["key"] == A for row in rows))
+        controller.setRemoteUserName(A, "张三的遥控")
+        self.assertEqual(
+            controller._config.get("remote_users", {}).get(A), "张三的遥控")
+        self.assertTrue(any(
+            row["key"] == A and row["name"] == "张三的遥控"
+            for row in controller.remoteUserProfiles))
+
+    def test_active_user_name_follows_the_selected_remote(self):
+        controller = self._controller()
+        self.assertEqual(controller.activeRemoteUserName, "")
+        controller.setRemoteUserName(A, "小明的方案")
+        self.assertEqual(controller.activeRemoteUserName, "小明的方案")
+
+    def test_recapture_saves_current_settings_to_the_target_user(self):
+        controller = self._controller()
+        controller._config["gain_db"] = 3
+        self.assertTrue(controller.recaptureRemoteUserSettings(B))
+        root = Path(config.config_root())
+        stored = json.loads(
+            config.config_path(root).read_text(encoding="utf-8"))
+        record = stored[remote_settings.STORE]["records"][B]
+        self.assertEqual(record.get("gain_db"), 3)
+        # 当前选中遥控不能被悄悄改掉，它的记录也不受影响。
+        self.assertEqual(controller.activeRemoteKey, A)
+        self.assertNotIn("gain_db", stored[remote_settings.STORE]["records"].get(A, {}))
+
+    def test_recapture_rejects_invalid_key(self):
+        controller = self._controller()
+        self.assertFalse(controller.recaptureRemoteUserSettings("not-a-key"))
+
+    def test_cross_user_import_requires_confirmation(self):
+        controller = self._controller()
+        profile = selection.CHROMECAST_PROFILE
+        devices = [{"key": A, "profile": profile}, {"key": B, "profile": profile}]
+        settings = config.load_config(config.config_path(config.config_root()))
+        settings[selection.KEY]["devices"] = devices
+        config.save_config(config.config_path(config.config_root()), settings)
+        controller._config = settings
+        controller._on_remote_devices_ready((devices, ""))
+        controller._config["gain_db"] = 9
+        self.assertTrue(controller.recaptureRemoteUserSettings(A))
+        document = controller._build_user_configuration(A)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "user.json"
+            settings_controller.app_profiles.write_user_configuration(path, document)
+            result = controller.importUserConfiguration(B, str(path), False)
+            self.assertFalse(result["ok"], result)
+            self.assertTrue(result["needsConfirmation"], result)
+            result = controller.importUserConfiguration(B, str(path), True)
+            self.assertTrue(result["ok"], result)
+        stored = json.loads(
+            config.config_path(config.config_root()).read_text(encoding="utf-8"))
+        self.assertEqual(
+            stored[remote_settings.STORE]["records"][B].get("gain_db"), 9)
+        self.assertEqual(controller.activeRemoteKey, A)
+
+    def test_radio_ambiguous_cannot_drive_the_restart_loop(self):
+        controller = self._controller()
+        controller._raw_input_state = "chromecast_radio_ambiguous"
+        self.assertTrue(controller._pairing_host_unconfirmed())
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot, mock.patch.object(
+            controller, "_log_pairing_repair"
+        ) as log:
+            controller.runAutomaticMaintenance(True)
+        single_shot.assert_not_called()
+        log.assert_not_called()
+
+    def test_connected_bubble_fires_once_with_user_and_battery(self):
+        controller = self._controller()
+        controller.setRemoteUserName(A, "Jacken")
+        emitted = []
+        controller.remoteConnectedNotificationRequested.connect(
+            lambda text: emitted.append(text))
+        controller._set_bridge_connected(True)
+        self.assertEqual(emitted, [])  # 电量未到位不算可用
+        controller._set_bridge_input_states(types.SimpleNamespace(
+            raw_input_state="configured", hid_tap_state="ready",
+            voice_key_physicalizer_state="not_required",
+            battery_level=76, remote_model=""))
+        self.assertEqual(len(emitted), 1)
+        self.assertIn("Jacken", emitted[0])
+        self.assertIn("已连接", emitted[0])
+        self.assertIn("76%", emitted[0])
+        # 同一连接重复刷新不再弹。
+        controller._set_bridge_input_states(types.SimpleNamespace(
+            raw_input_state="configured", hid_tap_state="ready",
+            voice_key_physicalizer_state="not_required",
+            battery_level=75, remote_model=""))
+        self.assertEqual(len(emitted), 1)
+        # 断开后重新武装，下次连接再弹一次。
+        controller._set_bridge_connected(False)
+        controller.setRemoteUserName(A, "")
+        controller._set_bridge_connected(True)
+        self.assertEqual(len(emitted), 2)
+        self.assertIn(A[:6].upper(), emitted[1])
+
+    def test_current_device_name_includes_unique_key_prefix(self):
+        controller = self._controller()
+        label = controller.currentRemoteModelName
+        self.assertIn(A[:6].upper(), label)
+
+    def test_fake_connection_triggers_repair_within_seconds(self):
+        # Windows 显示「已连接」但电量组件没显示：3 秒内必须自动修复。
+        controller = self._controller(connected=True)
+        controller._remote_battery_level = None
+        controller._battery_missing_since = (
+            time.time() - settings_controller.FAKE_CONNECTION_GRACE_SECONDS - 1)
+        patch, emitted = self._repair_probe(controller)
+        with patch as repair:
+            controller.runAutomaticMaintenance(True)
+        repair.assert_called_once()
+        self.assertTrue(emitted[0][3])
+
+    def test_disconnected_remote_keeps_the_long_battery_grace(self):
+        controller = self._controller(connected=False)
+        controller._remote_battery_level = None
+        controller._battery_missing_since = (
+            time.time() - settings_controller.FAKE_CONNECTION_GRACE_SECONDS - 1)
+        with mock.patch.object(bluetooth_repair, "repair_paired") as repair:
+            controller.runAutomaticMaintenance(True)
+        repair.assert_not_called()
+
+    def test_missing_battery_triggers_automatic_repair_after_grace(self):
+        # 用户现场判据：Windows 显示「已连接」但右下角电量组件不显示时，
+        # 遥控器实际不可用，必须自动执行修复。
+        controller = self._controller()
+        controller._remote_battery_level = None
+        controller._battery_missing_since = (
+            time.time() - settings_controller.BATTERY_MISSING_GRACE_SECONDS - 1)
+        patch, emitted = self._repair_probe(controller)
+        with patch as repair, mock.patch.object(
+            controller, "_log_pairing_repair"
+        ) as log:
+            controller.runAutomaticMaintenance(True)
+        repair.assert_called_once()
+        self.assertTrue(emitted[0][3], "battery trigger must run automatically")
+        log.assert_any_call("battery_missing", "auto_trigger")
+
+    def test_present_battery_never_triggers_a_repair(self):
+        controller = self._controller()
+        controller._remote_battery_level = 100
+        with mock.patch.object(bluetooth_repair, "repair_paired") as repair:
+            for _ in range(8):
+                controller.runAutomaticMaintenance(True)
+        repair.assert_not_called()
+
+    def test_battery_missing_with_bridge_stopped_does_not_repair(self):
+        controller = self._controller()
+        controller._remote_battery_level = None
+        controller._set_bridge_running(False)
+        controller._battery_missing_since = (
+            time.time() - settings_controller.BATTERY_MISSING_GRACE_SECONDS - 1)
+        with mock.patch.object(bluetooth_repair, "repair_paired") as repair:
+            for _ in range(4):
+                controller.runAutomaticMaintenance(True)
+        repair.assert_not_called()
+
+    def test_noop_repair_with_missing_battery_restarts_the_bridge(self):
+        controller = self._controller()
+        controller._remote_battery_level = None
+        controller._automatic_restart_allowed = lambda now: True
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot:
+            controller._on_remote_repair_ready((
+                A, True,
+                {"ok": False, "stage": "no_advertisement",
+                 "detail": "未发现遥控器广播，Windows 配对保持不变。"},
+                False,
+            ))
+        single_shot.assert_called_once()
+        self.assertIn("服务已重新启动", controller.remoteSelectionMessage)
+        self.assertGreater(controller._auto_restart_attempts, 0)
+
+    def test_full_automatic_followup_restarts_until_battery_appears(self):
+        # 修复完成后不需要再点任何按钮：监控重连、自动重启服务。
+        controller = self._controller()
+        controller._automatic_restart_allowed = lambda now: True
+        controller._remote_battery_level = None
+        controller._on_remote_repair_ready((
+            A, True, {"ok": True, "stage": "paired", "detail": "已自动重新配对。"},
+            True,
+        ))
+        self.assertGreater(controller._repair_followup_until, time.time())
+        controller._repair_followup_last_restart = time.time() - 21
+        controller._auto_restart_attempts = 0
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot, mock.patch.object(
+            controller, "_log_pairing_repair"
+        ) as log:
+            controller.runAutomaticMaintenance(True)
+        single_shot.assert_called_once()
+        log.assert_any_call("reconnect_followup", "restart")
+
+    def test_full_automatic_followup_stops_when_remote_is_usable(self):
+        controller = self._controller()
+        controller._remote_battery_level = 90
+        controller._repair_followup_until = time.time() + 300
+        controller._bluetooth_repair_needed = True
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot, mock.patch.object(
+            controller, "_log_pairing_repair"
+        ) as log:
+            controller.runAutomaticMaintenance(True)
+        single_shot.assert_not_called()
+        self.assertEqual(controller._repair_followup_until, 0.0)
+        self.assertFalse(controller._bluetooth_repair_needed)
+        log.assert_any_call("reconnect_followup", "connected")
+
+    def test_full_automatic_followup_restart_budget_is_bounded(self):
+        controller = self._controller()
+        controller._automatic_restart_allowed = lambda now: True
+        controller._remote_battery_level = None
+        controller._repair_followup_until = time.time() + 300
+        controller._repair_followup_last_restart = time.time() - 60
+        controller._auto_restart_attempts = 3
+        controller._battery_missing_since = 0.0
+        with mock.patch.object(
+            controller, "_log_pairing_repair"
+        ) as log:
+            for _ in range(4):
+                controller.runAutomaticMaintenance(True)
+        self.assertNotIn(mock.call("reconnect_followup", "restart"), log.call_args_list)
 
 
 if __name__ == "__main__":

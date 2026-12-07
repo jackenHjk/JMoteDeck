@@ -23,7 +23,156 @@ Item {
         id: launchAppPickerDialog
         tokens: root.tokens
         onApplicationSelected: function(process) {
+            // 从组合动作的某一步打开时，选中结果回填到那一步，而不是按键映射。
+            if (root.appPickerSource === "composite") {
+                compositeActionDialog.setApplicationTarget(process)
+                launchAppPickerDialog.close()
+                return
+            }
+            if (root.appPickerSource === "composite_close") {
+                compositeActionDialog.setCloseConfig("specified", process)
+                launchAppPickerDialog.close()
+                closeApplicationDialog.close()
+                return
+            }
+            if (root.appPickerSource === "close_application") {
+                actionEditor.applyCloseApplication(
+                    closeApplicationDialog.targetRow,
+                    closeApplicationDialog.targetTrigger,
+                    "specified", process)
+                launchAppPickerDialog.close()
+                closeApplicationDialog.close()
+                return
+            }
             root.applyPickedApplication(process)
+        }
+        onSwitchApplicationSelected: function(process, name, hint) {
+            if (root.appPickerSource === "composite_switch") {
+                compositeActionDialog.setSwitchConfig(process, name, hint)
+                launchAppPickerDialog.close()
+                return
+            }
+            if (root.appPickerSource !== "switch_application")
+                return
+            actionEditor.applySwitchApplication(
+                appPickerRowIndex, appPickerTrigger, process, name, hint)
+            launchAppPickerDialog.close()
+        }
+    }
+    // 默认用于按键映射；组合动作里的「启动应用」步骤复用它（三级弹窗）。
+    property string appPickerSource: "mapping"
+    // 聚焦输入框弹窗同理：按键映射 / 组合动作的某一步。
+    property string focusDialogSource: "mapping"
+    // 「关闭应用」弹窗同理：按键映射 / 组合动作的某一步。
+    property string closeDialogSource: "mapping"
+    // 「录制鼠标路径」弹窗同理：按键映射 / 组合动作的某一步。
+    property string mouseDialogSource: "mapping"
+    // 「聚焦输入框」的完整配置弹窗：确认后回填带方式的动作文本。
+    FocusInputDialog {
+        id: focusInputDialog
+        tokens: root.tokens
+        hoverScenePos: root.editorHoverScenePos
+        property int targetRow: -1
+        property string targetTrigger: "single_click"
+        onFocusConfigured: function(text) {
+            // 从组合动作某一步打开时，把配置回填到那一步。
+            if (root.focusDialogSource === "composite") {
+                compositeActionDialog.setFocusConfig(
+                    SettingsController.focusActionPayload(text))
+                return
+            }
+            actionEditor.applyCapturedShortcut(targetRow, targetTrigger, text)
+        }
+    }
+    // 「关闭应用」先选方式；「关闭指定应用」再复用上面的应用选择器。
+    CloseApplicationDialog {
+        id: closeApplicationDialog
+        tokens: root.tokens
+        // 弹窗打开时普通 hover 事件会被编辑面板的 Overlay 吞掉，改用页面
+        // 已有的窗口级鼠标位置旁路来算悬停。
+        hoverScenePos: root.editorHoverScenePos
+        onCurrentRequested: {
+            if (root.closeDialogSource === "composite") {
+                compositeActionDialog.setCloseConfig("current", "")
+                close()
+                return
+            }
+            actionEditor.applyCloseApplication(
+                targetRow, targetTrigger, "current", "")
+            close()
+        }
+        onSpecifiedRequested: {
+            appPickerRowIndex = targetRow
+            appPickerTrigger = targetTrigger
+            if (root.closeDialogSource === "composite") {
+                // 保持本弹窗开着，应用选择器作为三级弹窗叠在上面。
+                root.appPickerSource = "composite_close"
+                launchAppPickerDialog.purpose = "close"
+                launchAppPickerDialog.selectedProcess =
+                    compositeActionDialog.pendingCloseTarget()
+                launchAppPickerDialog.open()
+                return
+            }
+            // 保持本弹窗开着，应用选择器作为三级弹窗叠在上面。
+            root.appPickerSource = "close_application"
+            launchAppPickerDialog.purpose = "close"
+            launchAppPickerDialog.selectedProcess = ""
+            launchAppPickerDialog.open()
+        }
+    }
+    // 「组合动作」编辑弹窗：确认后把排好的步骤回填成一行动作文本。
+    CompositeActionDialog {
+        id: compositeActionDialog
+        tokens: root.tokens
+        property int targetRow: -1
+        property string targetTrigger: "single_click"
+        onStepsAccepted: function(text) {
+            actionEditor.applyCapturedShortcut(targetRow, targetTrigger, text)
+        }
+        onApplicationPickRequested: {
+            root.appPickerSource = "composite"
+            launchAppPickerDialog.purpose = "launch"
+            launchAppPickerDialog.selectedProcess =
+                compositeActionDialog.pendingApplicationTarget()
+            launchAppPickerDialog.open()
+        }
+        onSwitchApplicationPickRequested: {
+            root.appPickerSource = "composite_switch"
+            launchAppPickerDialog.purpose = "switch"
+            launchAppPickerDialog.selectedProcess =
+                compositeActionDialog.pendingSwitchTarget()
+            launchAppPickerDialog.open()
+        }
+        onFocusConfigRequested: {
+            root.focusDialogSource = "composite"
+            focusInputDialog.openForPayload(
+                compositeActionDialog.pendingFocusPayload())
+        }
+        onCloseConfigRequested: {
+            root.closeDialogSource = "composite"
+            closeApplicationDialog.open()
+        }
+        onMouseMacroConfigRequested: {
+            root.mouseDialogSource = "composite"
+            mouseMacroDialog.openFor(compositeActionDialog.pendingMouseMacroText())
+        }
+    }
+    // 「录制鼠标路径」编辑弹窗：录制移动/点击/延时后回填一行动作文本。
+    MouseMacroDialog {
+        id: mouseMacroDialog
+        tokens: root.tokens
+        property int targetRow: -1
+        property string targetTrigger: "single_click"
+        onStepsAccepted: function(text) {
+            if (root.mouseDialogSource === "composite") {
+                compositeActionDialog.setMouseMacroConfig(text)
+                root.mouseDialogSource = "mapping"
+                return
+            }
+            SettingsController.syncCompositeMouseMacroRename(
+                mouseMacroDialog.sourceText, text)
+            actionEditor.applyCapturedShortcut(targetRow, targetTrigger, text)
+            actionEditor.noteMouseMacroEdited(targetRow, targetTrigger, text)
         }
     }
     // The application bar mirrors Logi Options+: the first chip is always the
@@ -319,7 +468,7 @@ Item {
     // 表示清空悬浮状态。
     property point editorHoverScenePos: Qt.point(-1, -1)
     onEditorHoverScenePosChanged: {
-        if (editorHoverScenePos.x < 0)
+        if (editorHoverScenePos.x < 0 || anyActionDialogOpen)
             editorHoverButtonId = ""
         else
             editorHoverButtonId = editorHoverButtonAt(
@@ -327,6 +476,29 @@ Item {
     }
     // 面板关闭后清掉残留的悬浮高亮（过滤器在面板关闭后不再写入）。
     onMappingPanelOpenChanged: if (!mappingPanelOpen) editorHoverButtonId = ""
+    // 任何弹窗盖在按键页上时都不再显示跟随鼠标的按键卡片，避免卡片
+    // 叠在弹窗上面；弹窗打开时同时清掉悬浮状态，关闭后不会残留闪现。
+    readonly property bool anyActionDialogOpen:
+        mappingAppPickerDialog.visible
+        || launchAppPickerDialog.visible
+        || focusInputDialog.visible
+        || closeApplicationDialog.visible
+        || compositeActionDialog.visible
+        || mouseMacroDialog.visible
+        || shortcutRecorder.visible
+        || actionEditorNoteDialog.visible
+        || actionEditorDiscardConfirmDialog.visible
+        || restoreMappingDefaultsDialog.visible
+        || mappingBundleDialog.visible
+        || mappingImportConfirmDialog.visible
+        || mappingBundleExportDialog.visible
+        || mappingBundleImportDialog.visible
+        || removeMappingAppConfirmDialog.visible
+        || pluginAppLockedDialog.visible
+        || winuhidInstallConfirmDialog.visible
+        || interceptionInstallConfirmDialog.visible
+        || driverManagerDialog.visible
+    onAnyActionDialogOpenChanged: if (anyActionDialogOpen) editorHoverButtonId = ""
     // 编辑状态退出、回到连线页面：持续检测随之自动结束。
     onMappingPanelExpandedChanged: if (!mappingPanelExpanded
             && SettingsController.keyDetectionActive)
@@ -356,6 +528,9 @@ Item {
         const note = (noteText || "").trim()
         if (note.length > 0 && note !== qsTr("未命名"))
             return note
+        const macroName = SettingsController.mouseMacroNameForText(binding)
+        if (macroName.length > 0)
+            return macroName
         return SettingsController.formatActionText(binding)
     }
 
@@ -603,6 +778,8 @@ Item {
     function openApplicationPicker(rowIndex, trigger, currentText) {
         appPickerRowIndex = rowIndex
         appPickerTrigger = trigger || "single_click"
+        appPickerSource = "mapping"
+        launchAppPickerDialog.purpose = "launch"
         // 这一行存的就是全部记忆：改成别的动作后文本变了，勾选自然也消失。
         launchAppPickerDialog.selectedProcess =
             SettingsController.applicationLaunchTarget(currentText)
@@ -613,6 +790,16 @@ Item {
         actionEditor.applyPickedApplication(
             appPickerRowIndex, appPickerTrigger, process)
         launchAppPickerDialog.close()
+    }
+
+    function openSwitchApplicationPicker(rowIndex, trigger, currentText) {
+        appPickerRowIndex = rowIndex
+        appPickerTrigger = trigger || "single_click"
+        appPickerSource = "switch_application"
+        launchAppPickerDialog.purpose = "switch"
+        launchAppPickerDialog.selectedProcess =
+            SettingsController.switchApplicationTarget(currentText)
+        launchAppPickerDialog.open()
     }
 
     Timer {
@@ -1547,6 +1734,9 @@ Item {
         // 保存成功 / 确认放弃时先立起这面旗，onClosed 就不再把当前行暂存
         // 进缓冲；换页隐藏面板这种「会话还在」的关闭才需要暂存。
         property bool closeFinalizesSession: false
+        // 鼠标路径的步骤存在注册表里，名称不变时动作文本也不变；单靠文本
+        // 比较会把“改了步骤”误判成没改，这里单独记一笔，确保「完成」可点。
+        property bool mouseMacroPayloadDirty: false
         // 右侧分类列表里点的动作写给哪个手势（单击 / 双击 / 长按）。
         property string activeTrigger: "single_click"
         // 分类列表的展开状态：标题 → 是否展开；没记录的按「第一组展开」处理。
@@ -1596,6 +1786,46 @@ Item {
         function applyOptionToActiveTrigger(option) {
             if (rowIndex < 0)
                 return
+            const formatted = SettingsController.formatActionText(option)
+            // 「切换到指定应用」要先从运行中的应用里挑一个（放映中的 PPT
+            // 会记住放映模式），挑完再回填。
+            if (SettingsController.isSwitchApplicationText(formatted)) {
+                root.openSwitchApplicationPicker(rowIndex, activeTrigger, activeText())
+                return
+            }
+            // 「聚焦输入框」先配置方式，再回填。
+            if (SettingsController.isFocusInputText(formatted)) {
+                focusInputDialog.targetRow = rowIndex
+                focusInputDialog.targetTrigger = activeTrigger
+                root.focusDialogSource = "mapping"
+                focusInputDialog.openFor(activeText())
+                return
+            }
+            // 「录制鼠标路径」先录制/编辑步骤，确认后回填。
+            if (SettingsController.isMouseMacroText(formatted)) {
+                root.mouseDialogSource = "mapping"
+                mouseMacroDialog.targetRow = rowIndex
+                mouseMacroDialog.targetTrigger = activeTrigger
+                mouseMacroDialog.openFor(activeText())
+                return
+            }
+            // 「组合动作」先编辑步骤，确认后回填。
+            if (SettingsController.isCompositeText(formatted)) {
+                compositeActionDialog.targetRow = rowIndex
+                compositeActionDialog.targetTrigger = activeTrigger
+                compositeActionDialog.openFor(activeText())
+                return
+            }
+            // 「关闭应用」先弹方式选择；指定应用时再叠一层应用选择器。
+            if (SettingsController.isCloseApplicationChoiceText(
+                    SettingsController.formatActionText(option))) {
+                root.appPickerSource = "mapping"
+                root.closeDialogSource = "mapping"
+                closeApplicationDialog.targetRow = rowIndex
+                closeApplicationDialog.targetTrigger = activeTrigger
+                closeApplicationDialog.open()
+                return
+            }
             // 「启动应用」要先挑一个程序，挑完再回填。
             if (SettingsController.isLaunchApplicationText(
                     SettingsController.formatActionText(option))) {
@@ -1715,6 +1945,7 @@ Item {
             || doubleNote !== originalDoubleNote
             || longNote !== originalLongNote
             || injectMode !== originalInjectMode
+            || mouseMacroPayloadDirty
         // 会话里只要还有没落盘的改动（缓冲里的其他行 + 当前行），就都算
         // 有草稿；✕ 和离开提示都按整个会话判断。
         readonly property bool draftDirty:
@@ -1745,7 +1976,9 @@ Item {
                     primaryNote: primaryNote,
                     doubleNote: doubleNote,
                     longNote: longNote,
-                    injectMode: injectMode
+                    injectMode: injectMode,
+                    mouseMacroPayloadDirty: mouseMacroPayloadDirty,
+                    mouseMacroTrigger: activeTrigger
                 })
             } else {
                 setPendingEdit(key, null)
@@ -1806,6 +2039,7 @@ Item {
             originalDoubleNote = doubleNoteValue
             originalLongNote = longNoteValue
             originalInjectMode = injectMode
+            mouseMacroPayloadDirty = false
             // 这颗按键在本次编辑里改过还没落盘：接着用缓冲里的草稿。
             const pending = pendingEdits[draftTarget + "|" + rowIndexValue]
             if (pending) {
@@ -1816,6 +2050,7 @@ Item {
                 doubleNote = pending.doubleNote
                 longNote = pending.longNote
                 injectMode = pending.injectMode
+                mouseMacroPayloadDirty = pending.mouseMacroPayloadDirty === true
             }
             syncInjectModeToActions()
             // 下拉框的选中项是用户交互状态，不会跟着 injectMode 绑定走：
@@ -1838,6 +2073,20 @@ Item {
             })
         }
 
+        // 卡片点击统一入口：openForRow 首次打开会重置成单击，必须在它之后
+        // 再写 activeTrigger，才能让点双击/长按格进入编辑时落在对应手势。
+        function openMappingEditor(rowIndexValue, buttonIdValue, actionText,
+                                   doubleTextValue, longTextValue,
+                                   singleNoteValue, doubleNoteValue, longNoteValue,
+                                   gesture) {
+            SettingsController.selectButton(buttonIdValue)
+            actionEditor.openForRow(
+                rowIndexValue, buttonIdValue, root.shortButtonName(buttonIdValue),
+                actionText, doubleTextValue, longTextValue,
+                singleNoteValue, doubleNoteValue, longNoteValue)
+            actionEditor.activeTrigger = gesture || "single_click"
+        }
+
         function applyCapturedShortcut(targetRow, trigger, chord) {
             if (!visible || targetRow !== rowIndex)
                 return
@@ -1851,11 +2100,48 @@ Item {
             syncing = false
         }
 
+        // 鼠标路径的步骤不写进动作文本（同名改步骤时文本完全一样），
+        // 单独置脏，避免「完成」被误置灰、保存时又被当成没改跳过。
+        function noteMouseMacroEdited(targetRow, trigger, chord) {
+            if (!visible || targetRow !== rowIndex || chord !== activeText())
+                return
+            mouseMacroPayloadDirty = true
+        }
+
         // 「启动应用」选中程序后只回填当前手势，落盘等「完成」。
+        function applyCloseApplication(targetRow, trigger, mode, process) {
+            if (!visible || targetRow !== rowIndex)
+                return
+            const text = SettingsController.closeApplicationText(mode, process)
+            syncing = true
+            if (trigger === "single_click")
+                primaryText = text
+            else if (trigger === "double_click")
+                doubleText = text
+            else if (trigger === "long_press")
+                longText = text
+            syncing = false
+        }
+
         function applyPickedApplication(targetRow, trigger, process) {
             if (!visible || targetRow !== rowIndex)
                 return
             const text = SettingsController.applicationLaunchText(process)
+            syncing = true
+            if (trigger === "single_click")
+                primaryText = text
+            else if (trigger === "double_click")
+                doubleText = text
+            else if (trigger === "long_press")
+                longText = text
+            syncing = false
+        }
+
+        function applySwitchApplication(targetRow, trigger, process, name, hint) {
+            if (!visible || targetRow !== rowIndex)
+                return
+            const text = SettingsController.switchApplicationText(
+                process, name, hint)
             syncing = true
             if (trigger === "single_click")
                 primaryText = text
@@ -1900,6 +2186,7 @@ Item {
             rowIndex = entry.rowIndex
             buttonId = entry.buttonId
             draftTarget = entry.identity
+            mouseMacroPayloadDirty = entry.mouseMacroPayloadDirty === true
             primaryText = entry.primary
             doubleText = entry.double
             longText = entry.long
@@ -2052,6 +2339,7 @@ Item {
             SettingsController.setButtonInjectMode(buttonId, injectMode)
             // 全部落盘：清掉会话缓冲，关闭面板时不再暂存当前行。
             pendingEdits = ({})
+            mouseMacroPayloadDirty = false
             closeFinalizesSession = true
             requestClose()
             return true
@@ -2357,6 +2645,20 @@ Item {
                     }
                 }
 
+                CompactButton {
+                    objectName: "actionEditorEditMouseMacroButton"
+                    tokens: root.tokens
+                    text: qsTr("编辑路径")
+                    visible: SettingsController.isMouseMacroText(
+                        actionEditor.activeText())
+                    onClicked: {
+                        root.mouseDialogSource = "mapping"
+                        mouseMacroDialog.targetRow = actionEditor.rowIndex
+                        mouseMacroDialog.targetTrigger = actionEditor.activeTrigger
+                        mouseMacroDialog.openFor(actionEditor.activeText())
+                    }
+                }
+
                 Item { Layout.fillWidth: true }
                 CompactButton {
                     objectName: "actionEditorSaveButton"
@@ -2387,6 +2689,7 @@ Item {
         onAccepted: {
             // 确认放弃：整个会话的缓冲一起清掉，关闭时不再暂存。
             actionEditor.pendingEdits = ({})
+            actionEditor.mouseMacroPayloadDirty = false
             actionEditor.closeFinalizesSession = true
             actionEditor.requestClose()
         }
@@ -2494,6 +2797,17 @@ Item {
                         font.pixelSize: tokens.fontSizePageTitle
                         font.weight: Font.DemiBold
                         color: tokens.textPrimary
+                        Layout.alignment: Qt.AlignBaseline
+                    }
+                    Label {
+                        objectName: "mappingUserBadge"
+                        text: SettingsController.activeRemoteUserName
+                            ? qsTr("当前方案：%1").arg(
+                                SettingsController.activeRemoteUserName)
+                            : qsTr("当前方案：默认")
+                        font.family: tokens.fontFamily
+                        font.pixelSize: tokens.fontSizeBody
+                        color: tokens.voiceAccent
                         Layout.alignment: Qt.AlignBaseline
                     }
                     Label {
@@ -2676,6 +2990,7 @@ Item {
                         model: ButtonMappingModel
                         onItemAdded: root.scheduleConnectorRepaint()
                         delegate: MappingCard {
+                            id: mappingCard
                             required property int index
                             required property string buttonId
                             required property string displayName
@@ -2713,14 +3028,14 @@ Item {
                             onHeightChanged: root.scheduleConnectorRepaint()
                             onVisibleChanged: root.scheduleConnectorRepaint()
                             Component.onCompleted: root.scheduleConnectorRepaint()
-                            onClicked: {
-                                SettingsController.selectButton(buttonId)
-                                actionEditor.openForRow(
-                                    index, buttonId, root.shortButtonName(buttonId), actionText,
-                                    doubleClickText, longPressText,
-                                    singleNote, doubleNote, longNote
-                                )
+                            openEditorForGesture: function(gesture) {
+                                actionEditor.openMappingEditor(
+                                    index, buttonId, actionText, doubleClickText, longPressText,
+                                    singleNote, doubleNote, longNote, gesture)
                             }
+                            onClicked: root.openMappingEditor(
+                                index, buttonId, actionText, doubleClickText, longPressText,
+                                singleNote, doubleNote, longNote, "single_click")
                         }
                     }
                 }
@@ -3089,6 +3404,7 @@ Item {
                         model: ButtonMappingModel
                         onItemAdded: root.scheduleConnectorRepaint()
                         delegate: MappingCard {
+                            id: mappingCard
                             required property int index
                             required property string buttonId
                             required property string displayName
@@ -3126,14 +3442,14 @@ Item {
                             onHeightChanged: root.scheduleConnectorRepaint()
                             onVisibleChanged: root.scheduleConnectorRepaint()
                             Component.onCompleted: root.scheduleConnectorRepaint()
-                            onClicked: {
-                                SettingsController.selectButton(buttonId)
-                                actionEditor.openForRow(
-                                    index, buttonId, root.shortButtonName(buttonId), actionText,
-                                    doubleClickText, longPressText,
-                                    singleNote, doubleNote, longNote
-                                )
+                            openEditorForGesture: function(gesture) {
+                                actionEditor.openMappingEditor(
+                                    index, buttonId, actionText, doubleClickText, longPressText,
+                                    singleNote, doubleNote, longNote, gesture)
                             }
+                            onClicked: root.openMappingEditor(
+                                index, buttonId, actionText, doubleClickText, longPressText,
+                                singleNote, doubleNote, longNote, "single_click")
                         }
                     }
                 }
@@ -3179,18 +3495,7 @@ Item {
                     onClicked: restoreMappingDefaultsDialog.open()
                     KeyNavigation.tab: root.lastFocusItem
                 }
-                // 全局 + 各应用布局的整体备份：一个弹窗里既能导出也能导入。
-                CompactButton {
-                    id: mappingBundleButton
-                    objectName: "mappingBundleButton"
-                    tokens: root.tokens
-                    // 和「恢复默认」一致的文字按钮样式。
-                    flat: true
-                    text: qsTr("导入/导出")
-                    enabled: !SettingsController.configurationReadOnly
-                    onClicked: mappingBundleDialog.open()
-                    Accessible.name: qsTr("导入或导出按键配置")
-                }
+                // 导入 / 导出已统一放到「用户」页；这里只保留恢复默认。
                 // 稿子 .sp：弹性留白，把驱动入口推到右侧。
                 Item { Layout.fillWidth: true }
                 // 稿子 .drv：6px 空心圆 + 「驱动」+ 粗体状态，margin-right 4。
@@ -3368,6 +3673,7 @@ Item {
             // 只有编辑状态下、鼠标浮在某颗键上时才显示；关掉面板时渐隐。
             readonly property bool wantVisible:
                 root.mappingPanelExpanded
+                && !root.anyActionDialogOpen
                 && buttonId.length > 0 && root.editorHoverScenePos.x >= 0
             // 关闭面板时 120ms 快速渐隐，让连线卡片等它完全消失后再渐显。
             opacity: wantVisible ? 1 : 0

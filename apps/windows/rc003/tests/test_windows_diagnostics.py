@@ -2282,5 +2282,20 @@ class RunDiagnosticsStopsAfterCancellationTests(unittest.TestCase):
         self.assertEqual([c.check_id for c in report.checks], ["os_version"])
 
 
+class SelectedRemoteCheckTests(unittest.TestCase):
+    def test_chromecast_remote_is_recognised_and_saved_key_is_passed_to_scan(self):
+        from motedeck import remote_selection
+
+        saved = "d" * 64
+        rows = [{"key": saved, "profile": remote_selection.CHROMECAST_PROFILE,
+                 "label": "谷歌 Chromecast 遥控器", "model_confirmed": True}]
+        with mock.patch.object(remote_selection, "scan_paired", return_value=rows) as scan:
+            result = diag.check_selected_remote(saved)
+
+        self.assertEqual(result.status, diag.CheckStatus.PASS)
+        self.assertEqual(result.result_code, "single_match")
+        scan.assert_called_once_with(cancel_event=None, active_key=saved)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1184,6 +1184,9 @@ class VoiceRightAltOwnershipTests(unittest.TestCase):
         self.assertFalse(self.raw.physical_key_has_ambiguous_owners(self.ralt))
 
     def test_tracker_reset_clears_multi_device_history(self):
+        # 这一项会额外激活一次 tracker；setUp 的 cleanup 只配平 setUp 那次，
+        # 不补这一条会把 owner 泄漏到后面的 Windows-only 用例。
+        self.addCleanup(self.raw._set_physical_keyboard_tracker_active, False)
         for clear in (
             self.raw._clear_physical_keyboard_snapshot,
             lambda: self.raw._set_physical_keyboard_tracker_active(True),

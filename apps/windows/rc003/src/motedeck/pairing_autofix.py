@@ -54,6 +54,14 @@ REPAIR_BACKOFF_COOLDOWN_SECONDS = 60 * 60.0
 MAX_CONSECUTIVE_REPAIR_FAILURES = 8
 AUTO_RESTART_COOLDOWN_SECONDS = 20.0
 MAX_AUTO_RESTART_ATTEMPTS = 2
+# A repair that changed nothing (no advertisement / refused unpair) must not
+# start the 15-minute cooldown, but it still needs a short throttle so the
+# 25-second BLE scan is not restarted every maintenance tick.
+AUTO_RETRY_COOLDOWN_SECONDS = 60.0
+# The bridge's "paired but unconfirmed" diagnosis is persistent evidence that
+# survives app/service restarts. Keep the first-seen time on disk so a user
+# who restarts every few seconds cannot starve the automatic repair trigger.
+BROKEN_PERSIST_SECONDS = 30.0
 
 
 def state_path(config_root: Union[Path, str]) -> Path:
@@ -87,11 +95,13 @@ def _normalize_row(row: dict) -> dict:
         "seen_connected": bool(row.get("seen_connected")),
         "last_connected": connected if connected is True or connected is False else None,
         "last_repair_at": _float(row.get("last_repair_at")),
+        "last_attempt_at": _float(row.get("last_attempt_at")),
         "consecutive_failures": int(
             failures if isinstance(failures, int) and not isinstance(failures, bool)
             and 0 <= failures <= MAX_CONSECUTIVE_REPAIR_FAILURES else 0
         ),
         "awaiting_baseline": bool(row.get("awaiting_baseline")),
+        "broken_since": max(0.0, _float(row.get("broken_since"))),
         "transitions": _normalize_transitions(row.get("transitions")),
     }
 
@@ -252,6 +262,8 @@ def repair_gate(
     )
     if current - row["last_repair_at"] < effective_cooldown:
         return "cooldown"
+    if current - row["last_attempt_at"] < AUTO_RETRY_COOLDOWN_SECONDS:
+        return "retry_cooldown"
     return ""
 
 
@@ -262,6 +274,52 @@ def repairs_exhausted(state: dict, key: str) -> bool:
         _peek(state, key)["consecutive_failures"]
         >= MAX_CONSECUTIVE_REPAIR_FAILURES
     )
+
+
+def record_attempt(state: dict, key: str, *, now: Optional[float] = None) -> dict:
+    """Throttle the *next* attempt without counting a real repair failure.
+
+    Used for outcomes where Windows pairing was not touched (nothing was
+    unpaired). The 2026-11-20 field log had four manual attempts that all
+    ended this way; calling ``record_repair`` for them started a 15-minute
+    cooldown and blocked the automatic path exactly when it was needed.
+    """
+
+    if not remote_selection.valid_key(key):
+        return state
+    row = _device(state, key)
+    row["last_attempt_at"] = time.time() if now is None else float(now)
+    return state
+
+
+def observe_identity_mismatch(
+    state: dict,
+    key: str,
+    active: bool,
+    *,
+    now: Optional[float] = None,
+) -> tuple[bool, bool]:
+    """Persist the bridge's "paired but unconfirmed" evidence.
+
+    Returns ``(changed, persistent)``. ``persistent`` becomes true once the
+    signal has been seen continuously for ``BROKEN_PERSIST_SECONDS``; unlike
+    an in-memory poll counter it survives service/app restarts, which the
+    2026-11-20 field log showed can happen faster than three polls.
+    """
+
+    if not key or not remote_selection.valid_key(key):
+        return (False, False)
+    row = _device(state, key)
+    current = time.time() if now is None else float(now)
+    if active:
+        if row["broken_since"] <= 0:
+            row["broken_since"] = current
+            return (True, False)
+        return (False, current - row["broken_since"] >= BROKEN_PERSIST_SECONDS)
+    if row["broken_since"] > 0:
+        row["broken_since"] = 0.0
+        return (True, False)
+    return (False, False)
 
 
 def record_repair(
@@ -277,6 +335,7 @@ def record_repair(
         return state
     row = _device(state, key)
     row["last_repair_at"] = time.time() if now is None else float(now)
+    row["last_attempt_at"] = row["last_repair_at"]
     row["consecutive_failures"] = (
         0 if ok else min(MAX_CONSECUTIVE_REPAIR_FAILURES,
                          row["consecutive_failures"] + 1)
@@ -284,5 +343,6 @@ def record_repair(
     row["awaiting_baseline"] = True
     row["last_connected"] = None
     row["seen_connected"] = True
+    row["broken_since"] = 0.0
     row["transitions"] = []
     return state

@@ -35,6 +35,12 @@ BUNDLE_APP_FIELDS = {"name", "process", "hotkey", "mapping"}
 MAX_BYTES = 2 * 1024 * 1024
 MAX_PRESETS = 100
 MAPPING_FIELDS = ("bindings", "secondary_bindings", "display_notes")
+# 序列化后可能出现在一个按键动作里的全部字段，与 ButtonAction.to_dict 保持一致。
+ACTION_FIELDS = {
+    "kind", "keys", "uri", "inject_mode", "device", "op", "label", "target",
+    "close_mode", "steps", "focus_mode", "focus_signature", "focus_keys", "focus_point",
+    "mouse_steps", "mouse_name",
+}
 PROFILES = (
     device_catalog.RC003_ID,
     device_catalog.RC001_ID,
@@ -128,11 +134,11 @@ def validate_mapping(value: object, profile: str) -> dict:
 
 
 def _validate_action(raw: object, button: str, trigger: str, profile: str) -> key_mapping.ButtonAction:
-    # OpenMexia 设备动作会额外带 device / op / label 三个字段，
-    # 启动应用动作会额外带 target（要启动的进程名或可执行文件路径）。
-    if not isinstance(raw, dict) or set(raw) - {
-        "kind", "keys", "uri", "inject_mode", "device", "op", "label", "target"
-    }:
+    # 这里必须覆盖 ButtonAction 能序列化出的全部字段：设备动作带 device / op /
+    # label，启动应用带 target，关闭应用带 close_mode，组合动作带 steps，聚焦
+    # 输入带 focus_mode / focus_signature / focus_keys / focus_point。少列任何
+    # 一个，带该动作的全局布局就无法保存为配置或添加应用配置。
+    if not isinstance(raw, dict) or set(raw) - ACTION_FIELDS:
         raise ValueError("按键动作格式无效。")
     action = key_mapping.ButtonAction.from_dict(raw)
     if action.kind in {key_mapping.ActionKind.VOICE, key_mapping.ActionKind.VOICE_TOGGLE}:

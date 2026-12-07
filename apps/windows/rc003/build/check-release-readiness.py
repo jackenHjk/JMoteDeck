@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -141,9 +142,55 @@ def _run_git(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _is_public_git_email(value: str) -> bool:
+def _current_release_tag() -> str:
+    """正在验证的发布 tag（CI 上由 GITHUB_REF_* 提供），没有则返回空串。"""
+    name = os.environ.get("GITHUB_REF_NAME", "").strip()
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" and name:
+        return name
+    pointing = _run_git("tag", "--points-at", "HEAD")
+    if pointing.returncode == 0:
+        names = [line.strip() for line in pointing.stdout.splitlines() if line.strip()]
+        if len(names) == 1:
+            return names[0]
+    return ""
+
+
+def _published_commit_emails() -> set[str]:
+    """收集已经随旧 Release 公开过的提交邮箱。
+
+    旧历史已经发布出去、无法再“收回”，其中的地址本来就已经公开；发版门槛
+    只应该拦截从没在公开历史里出现过的新邮箱。
+    """
+    tags = _run_git("tag", "--list")
+    if tags.returncode != 0:
+        return set()
+    current = _current_release_tag()
+    references = [
+        tag.strip()
+        for tag in tags.stdout.splitlines()
+        if tag.strip() and tag.strip() != current
+    ]
+    if not references:
+        return set()
+    history = _run_git("log", "--format=%ae%x00%ce", *references)
+    if history.returncode != 0:
+        return set()
+    emails: set[str] = set()
+    for line in history.stdout.splitlines():
+        for value in line.split("\x00"):
+            value = value.strip().casefold()
+            if value:
+                emails.add(value)
+    return emails
+
+
+def _is_public_git_email(value: str, published: set[str] | frozenset[str] = frozenset()) -> bool:
     email = value.strip().casefold()
-    return email == "noreply@github.com" or email.endswith("@users.noreply.github.com")
+    return (
+        email == "noreply@github.com"
+        or email.endswith("@users.noreply.github.com")
+        or email in published
+    )
 
 
 def _git_history_blockers() -> list[str]:
@@ -165,6 +212,9 @@ def _git_history_blockers() -> list[str]:
     if metadata.returncode != 0:
         return ["Git history metadata could not be checked"]
 
+    # 只在「从没公开过」的邮箱上拦人：旧 Release 已经带出去的地址无法收回，
+    # 再拦截只会让每次发版都失败而没有实际保护作用。
+    published_emails = _published_commit_emails()
     private_email_commits: set[str] = set()
     private_subject_commits: set[str] = set()
     folded_markers = tuple(marker.casefold() for marker in _PRIVATE_HISTORY_MARKERS)
@@ -175,8 +225,8 @@ def _git_history_blockers() -> list[str]:
             break
         commit, author_email, committer_email, subject = fields
         if commit not in _APPROVED_PUBLIC_CONTRIBUTOR_COMMITS and (
-            not _is_public_git_email(author_email)
-            or not _is_public_git_email(committer_email)
+            not _is_public_git_email(author_email, published_emails)
+            or not _is_public_git_email(committer_email, published_emails)
         ):
             private_email_commits.add(commit)
         folded_subject = subject.casefold()

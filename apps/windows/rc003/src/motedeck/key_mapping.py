@@ -113,6 +113,12 @@ class ActionKind(str, Enum):
     OPEN_REMOTE_MIC = "open_remote_mic"
     # 通用「启动应用」：启动用户在界面上选中的任意程序，目标存在 target 里。
     OPEN_APPLICATION = "open_application"
+    # 通用「关闭应用」：关闭指定程序（target）或当前前台应用。
+    CLOSE_APPLICATION = "close_application"
+    # 通用「切换到指定应用」：激活一个正在运行的程序窗口。身份按应用族
+    # 归一（例如 Word/WPS/PPT 的不同文档共用同一进程或应用族），不依赖
+    # 窗口标题或 PID。
+    SWITCH_TO_APPLICATION = "switch_to_application"
     OPEN_CODEX = "open_codex"
     OPEN_CLAUDE = "open_claude"
     OPEN_CMUX = "open_cmux"
@@ -127,6 +133,12 @@ class ActionKind(str, Enum):
     # 直接控制 OpenMexia 里的一台米家设备。动作本身只描述「哪台设备 + 哪个
     # 操作」，具体怎么执行由 OpenMexia 自己决定。
     OPENMEXIA_DEVICE = "openmexia_device"
+    # 把光标放进当前前台应用最合适的输入框（聊天框、搜索框等）。
+    FOCUS_INPUT = "focus_input"
+    # 组合动作：按顺序执行多个简单动作，例如「打开应用 → 聚焦输入框」。
+    COMPOSITE = "composite"
+    # 录制的鼠标路径：移动、左右键点击与延时，触发后按顺序回放。
+    MOUSE_MACRO = "mouse_macro"
 
     @classmethod
     def _missing_(cls, value: object):
@@ -326,6 +338,173 @@ APPLICATION_ACTIONS = frozenset(
     }
 )
 
+MAX_COMPOSITE_STEPS = 20
+
+# 「聚焦输入框」的几种工作方式：自动挑选、学习某个输入框、发送应用自己的
+# 聚焦快捷键、记录一个点击位置。
+FOCUS_MODE_AUTO = "auto"
+FOCUS_MODE_ELEMENT = "element"
+FOCUS_MODE_SHORTCUT = "shortcut"
+FOCUS_MODE_POINT = "point"
+FOCUS_MODES = frozenset(
+    {FOCUS_MODE_AUTO, FOCUS_MODE_ELEMENT, FOCUS_MODE_SHORTCUT, FOCUS_MODE_POINT}
+)
+MAX_FOCUS_SIGNATURE_LENGTH = 2048
+
+CLOSE_MODE_SPECIFIED = "specified"
+CLOSE_MODE_CURRENT = "current"
+CLOSE_MODES = frozenset({CLOSE_MODE_SPECIFIED, CLOSE_MODE_CURRENT})
+
+
+def normalize_close_mode(value: object) -> str:
+    mode = str(value or CLOSE_MODE_SPECIFIED).strip().lower()
+    if mode not in CLOSE_MODES:
+        raise ValueError("unknown close application mode")
+    return mode
+
+
+# 「切换到指定应用」的可选窗口提示。只有 PPT/WPS 演示的「放映中」窗口
+# 会写入 slideshow；普通窗口一律留空，避免把某个文档标题存成长期身份。
+SWITCH_HINT_SLIDESHOW = "slideshow"
+SWITCH_HINTS = frozenset({SWITCH_HINT_SLIDESHOW})
+
+
+def normalize_switch_hint(value: object) -> str:
+    hint = str(value or "").strip().lower()
+    if not hint:
+        return ""
+    if hint not in SWITCH_HINTS:
+        raise ValueError("unknown switch application hint")
+    return hint
+
+
+def normalize_focus_mode(value: object) -> str:
+    mode = str(value or FOCUS_MODE_AUTO).strip().lower()
+    if mode not in FOCUS_MODES:
+        raise ValueError("unknown focus input mode")
+    return mode
+
+# 组合动作里允许嵌套的动作：都是「按一下就结束」的简单动作。语音、
+# 鼠标长按、元素导航、OpenMexia 之外的组合动作本身都不能再嵌一层。
+COMPOSITE_STEP_KINDS = frozenset(
+    {
+        ActionKind.KEY_COMBO,
+        ActionKind.ESCAPE,
+        ActionKind.RETURN,
+        ActionKind.ARROW_UP,
+        ActionKind.ARROW_DOWN,
+        ActionKind.ARROW_LEFT,
+        ActionKind.ARROW_RIGHT,
+        ActionKind.DELETE_BACKWARD,
+        ActionKind.SHOW_DESKTOP,
+        ActionKind.CONTEXT_MENU,
+        ActionKind.APP_SWITCHER,
+        ActionKind.SYSTEM_VOLUME_UP,
+        ActionKind.SYSTEM_VOLUME_DOWN,
+        ActionKind.SYSTEM_VOLUME_MUTE,
+        ActionKind.PLAY_PAUSE,
+        ActionKind.MOUSE_LEFT_CLICK,
+        ActionKind.MOUSE_RIGHT_CLICK,
+        ActionKind.MOUSE_MIDDLE_CLICK,
+        ActionKind.QUICKER_URI,
+        ActionKind.OPEN_APPLICATION,
+        ActionKind.CLOSE_APPLICATION,
+        ActionKind.SWITCH_TO_APPLICATION,
+        ActionKind.OPEN_REMOTE_MIC,
+        ActionKind.OPEN_CODEX,
+        ActionKind.OPEN_CLAUDE,
+        ActionKind.OPEN_CMUX,
+        ActionKind.OPEN_WECHAT,
+        ActionKind.OPEN_CURSOR,
+        ActionKind.OPEN_SLACK,
+        ActionKind.OPEN_WECOM,
+        ActionKind.OPEN_NETEASE_MUSIC,
+        ActionKind.OPEN_CHROME,
+        ActionKind.OPEN_EDGE,
+        ActionKind.OPEN_ZED,
+        ActionKind.FOCUS_INPUT,
+        ActionKind.MOUSE_MACRO,
+    }
+)
+
+MAX_MOUSE_MACRO_STEPS = 4096
+MAX_MOUSE_MACRO_DURATION_MS = 60000
+# Windows 虚拟桌面坐标在副屏位于主屏左侧/上方时为负数。
+MIN_MOUSE_MACRO_COORDINATE = -65535
+MAX_MOUSE_MACRO_COORDINATE = 65535
+MOUSE_MACRO_STEP_KINDS = frozenset({"move", "click", "delay"})
+MOUSE_MACRO_BUTTONS = frozenset({"left", "right"})
+MAX_MOUSE_MACRO_NAME_LENGTH = 12
+# 组合动作备注与录制名称保持一致的长度/单行约束。
+MAX_COMPOSITE_NAME_LENGTH = 12
+
+
+def _normalize_mouse_steps(raw: object) -> tuple[tuple, ...]:
+    """校验录制的鼠标步骤；返回定长元组，避免可变 dict 混进动作对象。"""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError("mouse macro must contain at least one step")
+    if len(raw) > MAX_MOUSE_MACRO_STEPS:
+        raise ValueError("mouse macro contains too many steps")
+    result = []
+    for item in raw:
+        if isinstance(item, dict):
+            kind = str(item.get("kind") or "").strip().lower()
+            x, y = int(item.get("x", 0)), int(item.get("y", 0))
+            duration = int(item.get("duration_ms", 0))
+            button = str(item.get("button") or "").strip().lower()
+        elif isinstance(item, (list, tuple)) and len(item) == 5:
+            kind = str(item[0] or "").strip().lower()
+            x, y = int(item[1]), int(item[2])
+            duration = int(item[3])
+            button = str(item[4] or "").strip().lower()
+        else:
+            raise ValueError("invalid mouse macro step")
+        if kind not in MOUSE_MACRO_STEP_KINDS:
+            raise ValueError("unknown mouse macro step kind")
+        if (
+            not MIN_MOUSE_MACRO_COORDINATE <= x <= MAX_MOUSE_MACRO_COORDINATE
+            or not MIN_MOUSE_MACRO_COORDINATE <= y <= MAX_MOUSE_MACRO_COORDINATE
+        ):
+            raise ValueError("mouse macro coordinate out of range")
+        if not 0 <= duration <= MAX_MOUSE_MACRO_DURATION_MS:
+            raise ValueError("mouse macro duration out of range")
+        if kind == "move":
+            result.append((kind, x, y, max(duration, 16), ""))
+        elif kind == "click":
+            if button not in MOUSE_MACRO_BUTTONS:
+                raise ValueError("mouse macro click button must be left or right")
+            result.append((kind, 0, 0, 0, button))
+        else:
+            if duration <= 0:
+                raise ValueError("mouse macro delay must be positive")
+            result.append((kind, 0, 0, duration, ""))
+    return tuple(result)
+
+
+def normalize_mouse_macro_name(value: object) -> str:
+    """校验鼠标路径的操作名称：非空、单行、长度受限。"""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("mouse macro name must not be empty")
+    if len(text) > MAX_MOUSE_MACRO_NAME_LENGTH:
+        raise ValueError("mouse macro name is too long")
+    if any(character in text for character in ("\x00", "\r", "\n")):
+        raise ValueError("mouse macro name must stay on one line")
+    return text
+
+
+def normalize_composite_name(value: object) -> str:
+    """校验组合动作备注：可留空；非空时单行且最多 12 字。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) > MAX_COMPOSITE_NAME_LENGTH:
+        raise ValueError("composite name is too long")
+    if any(character in text for character in ("\x00", "\r", "\n")):
+        raise ValueError("composite name must stay on one line")
+    return text
+
+
 QUICKER_URI_PREFIX = "quicker:runaction:"
 MAX_QUICKER_URI_LENGTH = 2048
 
@@ -431,23 +610,89 @@ def normalize_application_target(value: object) -> str:
     return text
 
 
+MAX_APPLICATION_LABEL_LENGTH = 128
+
+
+def normalize_application_label(value: object) -> str:
+    """Normalize the friendly name shown for a switch-to-application action."""
+
+    if not isinstance(value, str):
+        raise TypeError("application label must be text")
+    text = value.strip()
+    if not text:
+        return ""
+    if len(text) > MAX_APPLICATION_LABEL_LENGTH:
+        raise ValueError("application label is too long")
+    if any(character in text for character in ("\x00", "\r", "\n")):
+        raise ValueError("application label must stay on one line")
+    return text
+
+
 @dataclass(frozen=True)
 class ButtonAction:
     kind: ActionKind
     keys: Tuple[str, ...] = field(default_factory=tuple)
     uri: str = ""
     inject_mode: str = "sendinput"
-    # 只有 OPENMEXIA_DEVICE 会带这三个字段：设备 id、操作 id、显示名。
+    # OPENMEXIA_DEVICE 带设备 id/操作 id/显示名；SWITCH_TO_APPLICATION
+    # 只带显示名（进程身份在 target 里）。
     device: str = ""
     op: str = ""
     label: str = ""
-    # 只有 OPEN_APPLICATION 会带：要启动的进程名或可执行文件路径。
+    # OPEN_APPLICATION / CLOSE_APPLICATION / SWITCH_TO_APPLICATION 会带：
+    # 进程名或可执行文件路径。
     target: str = ""
+    # 只有 COMPOSITE 会带：按顺序执行的子动作与用户备注名称。
+    steps: Tuple["ButtonAction", ...] = field(default_factory=tuple)
+    composite_name: str = ""
+    # 只有 FOCUS_INPUT 会带：聚焦方式与对应的学习数据。
+    focus_mode: str = FOCUS_MODE_AUTO
+    focus_signature: str = ""
+    focus_keys: Tuple[str, ...] = ()
+    focus_point: Tuple[float, float] = (0.5, 0.5)
+    # 只有 CLOSE_APPLICATION 会带：关闭指定程序或当前前台应用。
+    close_mode: str = CLOSE_MODE_SPECIFIED
+    # 只有 SWITCH_TO_APPLICATION 会带：可选的窗口形态提示（放映中）。
+    switch_hint: str = ""
+    # 只有 MOUSE_MACRO 会带：录制的鼠标步骤（move/click/delay）与操作名称。
+    mouse_steps: tuple = field(default_factory=tuple)
+    mouse_name: str = ""
 
     def to_dict(self) -> dict:
         if self.kind in (ActionKind.MOUSE_WHEEL_UP, ActionKind.MOUSE_WHEEL_DOWN):
             page_key = "pageup" if self.kind == ActionKind.MOUSE_WHEEL_UP else "pagedown"
             data = {"kind": ActionKind.KEY_COMBO.value, "keys": [page_key]}
+        elif self.kind == ActionKind.COMPOSITE:
+            if not self.steps or len(self.steps) > MAX_COMPOSITE_STEPS:
+                raise ValueError("composite action must contain 1-20 steps")
+            serialized = []
+            for step in self.steps:
+                if step.kind not in COMPOSITE_STEP_KINDS:
+                    raise ValueError(
+                        f"action {step.kind.value} cannot be used in a composite action"
+                    )
+                serialized.append(step.to_dict())
+            data = {"kind": self.kind.value, "steps": serialized}
+            name = normalize_composite_name(self.composite_name)
+            if name:
+                data["composite_name"] = name
+        elif self.kind == ActionKind.MOUSE_MACRO:
+            steps = _normalize_mouse_steps(self.mouse_steps)
+            data = {
+                "kind": self.kind.value,
+                "mouse_steps": [
+                    {
+                        "kind": step[0],
+                        "x": step[1],
+                        "y": step[2],
+                        "duration_ms": step[3],
+                        "button": step[4],
+                    }
+                    for step in steps
+                ],
+            }
+            if self.mouse_name:
+                data["mouse_name"] = normalize_mouse_macro_name(self.mouse_name)
         else:
             data = {"kind": self.kind.value, "keys": list(self.keys)}
             if self.kind == ActionKind.QUICKER_URI:
@@ -458,6 +703,39 @@ class ButtonAction:
                 data["label"] = validate_openmexia_label(self.label)
             elif self.kind == ActionKind.OPEN_APPLICATION:
                 data["target"] = normalize_application_target(self.target)
+            elif self.kind == ActionKind.CLOSE_APPLICATION:
+                mode = normalize_close_mode(self.close_mode)
+                data["close_mode"] = mode
+                if mode == CLOSE_MODE_SPECIFIED:
+                    data["target"] = normalize_application_target(self.target)
+            elif self.kind == ActionKind.SWITCH_TO_APPLICATION:
+                data["target"] = normalize_application_target(self.target)
+                hint = normalize_switch_hint(self.switch_hint)
+                if hint:
+                    data["switch_hint"] = hint
+                label = normalize_application_label(self.label)
+                if label:
+                    data["label"] = label
+            elif self.kind == ActionKind.FOCUS_INPUT:
+                mode = normalize_focus_mode(self.focus_mode)
+                data["focus_mode"] = mode
+                if mode == FOCUS_MODE_ELEMENT:
+                    signature = str(self.focus_signature or "").strip()
+                    if not signature:
+                        raise ValueError("learned focus element must carry a signature")
+                    data["focus_signature"] = signature[:MAX_FOCUS_SIGNATURE_LENGTH]
+                elif mode == FOCUS_MODE_SHORTCUT:
+                    if not self.focus_keys:
+                        raise ValueError("focus shortcut must contain at least one key")
+                    data["focus_keys"] = [
+                        str(key).strip().lower()
+                        for key in self.focus_keys
+                        if str(key).strip()
+                    ]
+                elif mode == FOCUS_MODE_POINT:
+                    x = min(max(float(self.focus_point[0]), 0.0), 1.0)
+                    y = min(max(float(self.focus_point[1]), 0.0), 1.0)
+                    data["focus_point"] = [x, y]
         # Only written when the button opted out of the default backend, so
         # every file written before per-button injection modes existed keeps
         # its exact previous bytes.
@@ -496,13 +774,119 @@ class ButtonAction:
             device = validate_openmexia_device(data.get("device"))
             op = validate_openmexia_op(data.get("op"))
             label = validate_openmexia_label(data.get("label"))
+        elif kind == ActionKind.SWITCH_TO_APPLICATION:
+            if "device" in data or "op" in data:
+                raise ValueError("switch application must not contain a device")
+            label = normalize_application_label(data.get("label", ""))
         elif any(key in data for key in ("device", "op", "label")):
             raise ValueError("non-OpenMexia action must not contain a device")
         target = ""
+        close_mode = CLOSE_MODE_SPECIFIED
+        switch_hint = ""
         if kind == ActionKind.OPEN_APPLICATION:
             target = normalize_application_target(data.get("target"))
-        elif "target" in data:
-            raise ValueError("non-application action must not contain a target")
+        elif kind == ActionKind.SWITCH_TO_APPLICATION:
+            target = normalize_application_target(data.get("target"))
+            switch_hint = normalize_switch_hint(data.get("switch_hint"))
+        elif kind == ActionKind.CLOSE_APPLICATION:
+            close_mode = normalize_close_mode(data.get("close_mode"))
+            if close_mode == CLOSE_MODE_SPECIFIED:
+                if not isinstance(data.get("target"), str):
+                    raise ValueError(
+                        "specified close application must carry a target"
+                    )
+                target = normalize_application_target(data.get("target"))
+            elif "target" in data:
+                raise ValueError(
+                    "current-application close must not contain a target"
+                )
+        else:
+            if "target" in data:
+                raise ValueError("non-application action must not contain a target")
+            if "close_mode" in data:
+                raise ValueError("non-close action must not contain a close mode")
+        if kind != ActionKind.SWITCH_TO_APPLICATION and "switch_hint" in data:
+            raise ValueError("non-switch action must not contain a switch hint")
+        focus_mode = FOCUS_MODE_AUTO
+        focus_signature = ""
+        focus_keys: Tuple[str, ...] = ()
+        focus_point: Tuple[float, float] = (0.5, 0.5)
+        if kind == ActionKind.FOCUS_INPUT:
+            focus_mode = normalize_focus_mode(data.get("focus_mode"))
+            if focus_mode == FOCUS_MODE_ELEMENT:
+                raw_signature = data.get("focus_signature")
+                if not isinstance(raw_signature, str) or not raw_signature.strip():
+                    raise ValueError("learned focus element must carry a signature")
+                focus_signature = raw_signature.strip()[:MAX_FOCUS_SIGNATURE_LENGTH]
+            elif "focus_signature" in data:
+                raise ValueError("only learned focus actions may carry a signature")
+            if focus_mode == FOCUS_MODE_SHORTCUT:
+                raw_focus_keys = data.get("focus_keys")
+                if (
+                    not isinstance(raw_focus_keys, (list, tuple))
+                    or not raw_focus_keys
+                    or not all(
+                        isinstance(key, str) and key.strip()
+                        for key in raw_focus_keys
+                    )
+                ):
+                    raise ValueError("focus shortcut must contain at least one key")
+                focus_keys = tuple(
+                    key.strip().lower() for key in raw_focus_keys if key.strip()
+                )
+            elif "focus_keys" in data:
+                raise ValueError("only shortcut focus actions may carry keys")
+            if focus_mode == FOCUS_MODE_POINT:
+                raw_point = data.get("focus_point")
+                if not isinstance(raw_point, (list, tuple)) or len(raw_point) != 2:
+                    raise ValueError("recorded focus point must contain two numbers")
+                try:
+                    focus_point = (
+                        min(max(float(raw_point[0]), 0.0), 1.0),
+                        min(max(float(raw_point[1]), 0.0), 1.0),
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("recorded focus point must contain two numbers") from exc
+            elif "focus_point" in data:
+                raise ValueError("only recorded focus actions may carry a point")
+        elif any(
+            key in data
+            for key in ("focus_mode", "focus_signature", "focus_keys", "focus_point")
+        ):
+            raise ValueError("non-focus action must not contain focus fields")
+        steps: Tuple[ButtonAction, ...] = ()
+        composite_name = ""
+        if kind == ActionKind.COMPOSITE:
+            raw_steps = data.get("steps")
+            if not isinstance(raw_steps, (list, tuple)) or not raw_steps:
+                raise ValueError("composite action must contain at least one step")
+            if len(raw_steps) > MAX_COMPOSITE_STEPS:
+                raise ValueError("composite action contains too many steps")
+            parsed_steps = []
+            for raw_step in raw_steps:
+                step = cls.from_dict(raw_step)
+                if step.kind not in COMPOSITE_STEP_KINDS:
+                    raise ValueError(
+                        f"action {step.kind.value} cannot be used in a composite action"
+                    )
+                parsed_steps.append(step)
+            steps = tuple(parsed_steps)
+            composite_name = normalize_composite_name(data.get("composite_name"))
+        elif "steps" in data:
+            raise ValueError("non-composite action must not contain steps")
+        elif "composite_name" in data:
+            raise ValueError("non-composite action must not contain composite name")
+        mouse_steps: tuple = ()
+        mouse_name = ""
+        if kind == ActionKind.MOUSE_MACRO:
+            mouse_steps = _normalize_mouse_steps(data.get("mouse_steps"))
+            raw_name = str(data.get("mouse_name") or "").strip()
+            if raw_name:
+                mouse_name = normalize_mouse_macro_name(raw_name)
+        elif "mouse_steps" in data:
+            raise ValueError("non-mouse-macro action must not contain mouse steps")
+        elif "mouse_name" in data:
+            raise ValueError("non-mouse-macro action must not contain mouse name")
         if kind in (ActionKind.MOUSE_WHEEL_UP, ActionKind.MOUSE_WHEEL_DOWN):
             page_key = "pageup" if kind == ActionKind.MOUSE_WHEEL_UP else "pagedown"
             return cls(
@@ -517,6 +901,16 @@ class ButtonAction:
             op=op,
             label=label,
             target=target,
+            steps=steps,
+            composite_name=composite_name,
+            focus_mode=focus_mode,
+            focus_signature=focus_signature,
+            focus_keys=focus_keys,
+            focus_point=focus_point,
+            close_mode=close_mode,
+            switch_hint=switch_hint,
+            mouse_steps=mouse_steps,
+            mouse_name=mouse_name,
         )
 
 

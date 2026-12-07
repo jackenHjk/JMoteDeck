@@ -452,18 +452,6 @@ Item {
                                         }
                                     }
                                     CompactButton {
-                                        objectName: "exportVoiceProfileButton"
-                                        tokens: root.tokens
-                                        compactMinimumWidth: tokens.buttonWidth4Chars
-                                        text: qsTr("导出")
-                                        enabled: !root.configurationWriteBusy
-                                        onClicked: {
-                                            voiceProfileExportDialog.pendingProfileId =
-                                                profileRow.profileId
-                                            voiceProfileExportDialog.open()
-                                        }
-                                    }
-                                    CompactButton {
                                         objectName: "deleteVoiceProfileButton"
                                         tokens: root.tokens
                                         compactMinimumWidth: tokens.buttonWidth4Chars
@@ -516,22 +504,6 @@ Item {
                         voiceProfileNameDialog.suggestedName = ""
                         voiceProfileNameDialog.open()
                     }
-                }
-                CompactButton {
-                    objectName: "exportAllVoiceProfilesButton"
-                    tokens: root.tokens
-                    compactMinimumWidth: tokens.buttonWidth4Chars
-                    text: qsTr("导出全部")
-                    enabled: !root.configurationWriteBusy
-                    onClicked: voiceProfileExportAllDialog.open()
-                }
-                CompactButton {
-                    objectName: "importVoiceProfileButton"
-                    tokens: root.tokens
-                    compactMinimumWidth: tokens.buttonWidth4Chars
-                    text: qsTr("导入配置")
-                    enabled: !root.configurationWriteBusy
-                    onClicked: voiceProfileImportDialog.open()
                 }
                 Item { Layout.fillWidth: true }
                 CompactButton {
@@ -1788,6 +1760,17 @@ Item {
                         font.pixelSize: tokens.fontSizePageTitle
                         font.weight: Font.DemiBold
                         color: tokens.textPrimary
+                        Layout.alignment: Qt.AlignBaseline
+                    }
+                    Label {
+                        objectName: "voiceUserBadge"
+                        text: SettingsController.activeRemoteUserName
+                            ? qsTr("当前方案：%1").arg(
+                                SettingsController.activeRemoteUserName)
+                            : qsTr("当前方案：默认")
+                        font.family: tokens.fontFamily
+                        font.pixelSize: tokens.fontSizeBody
+                        color: tokens.voiceAccent
                         Layout.alignment: Qt.AlignBaseline
                     }
                     Label {

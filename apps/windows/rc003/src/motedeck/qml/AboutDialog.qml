@@ -115,7 +115,7 @@ SettingsDialog {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
             color: root.tokens.textSecondary
-            text: qsTr("开源免费的蓝牙遥控器驱动，用电视遥控器控制电脑。")
+            text: qsTr("JMoteDeck：基于 HZDavy/MoteDeck fork 的定制版（v0.4.4 基线）；完整差异清单见本仓库 README。")
         }
 
         ColumnLayout {
@@ -125,12 +125,21 @@ SettingsDialog {
             LinkRow {
                 objectName: "aboutAuthorLink"
                 label: qsTr("作者")
-                value: "HZDavy"
+                value: "github.com/jackenHjk/JMoteDeck"
                 onClicked: SettingsController.openAuthorPage()
+            }
+            UiLabel {
+                objectName: "aboutForkAttributionLabel"
+                tokens: root.tokens
+                kind: noteKind
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: root.tokens.textTertiary
+                text: qsTr("源自 HZDavy/MoteDeck（v0.4.4 基线），已按 GPL-3.0-only 保留上游修改声明")
             }
             LinkRow {
                 objectName: "aboutWebsiteLink"
-                label: qsTr("官网")
+                label: qsTr("源项目地址")
                 value: "hzdavy.github.io/MoteDeck"
                 onClicked: SettingsController.openWebsite()
             }

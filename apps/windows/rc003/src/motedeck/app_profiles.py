@@ -26,7 +26,10 @@ import json
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from . import config, device_catalog, key_mapping, mapping_presets, remote_layout
+from . import (
+    config, device_catalog, key_mapping, mapping_presets, remote_layout,
+    remote_selection, remote_settings,
+)
 
 FILENAME = "app_profiles.json"
 LEGACY_FILENAME = "mapping_presets.json"
@@ -69,6 +72,12 @@ OPTIONAL_VOICE_KEY_FIELDS = ("short_press_resend", "gain_steps", "gain_auto",
                             "badge_text", "badge_glyph", "badge_color",
                             "badge_bg")
 VOICE_KEYS_FIELD = "voice_keys"
+# 用户页的一次性备份：显式携带用户身份，导入到别的用户时必须二次确认。
+USER_CONFIG_FORMAT = "RemoteMic.user-configuration"
+USER_CONFIG_SCHEMA_VERSION = 1
+USER_CONFIG_FIELDS = {
+    "format", "schema_version", "user", "settings", "bindings", "voice_keys",
+}
 ENTRY_FIELDS = ("id", "name", "scope", "process", "hotkey", "mapping",
                 *VOICE_FIELDS, VOICE_KEYS_FIELD)
 SCHEMA_VERSION = 6
@@ -428,6 +437,68 @@ def read_export(path: Path, profile: str = device_catalog.RC003_ID) -> dict:
     if document["profile"] != profile:
         raise ValueError("配置的遥控器型号与当前型号不同，请先切换设备。")
     return document
+
+
+def validate_user_configuration(value: dict) -> dict:
+    """校验用户页一次性备份；身份字段是跨用户确认的依据，不可省略。"""
+    if (not isinstance(value, dict) or set(value) != USER_CONFIG_FIELDS
+            or value.get("format") != USER_CONFIG_FORMAT
+            or type(value.get("schema_version")) is not int
+            or value["schema_version"] != USER_CONFIG_SCHEMA_VERSION):
+        raise ValueError("请选择本软件导出的用户配置文件。")
+    user = value["user"]
+    if (not isinstance(user, dict)
+            or set(user) != {"key", "name", "profile"}):
+        raise ValueError("用户配置信息不完整。")
+    key = str(user.get("key") or "").strip()
+    if not remote_selection.valid_key(key):
+        raise ValueError("用户配置里的设备身份无效。")
+    profile = str(user.get("profile") or "").strip()
+    if not profile:
+        raise ValueError("用户配置缺少遥控器型号。")
+    name = str(user.get("name") or "").strip()[:32]
+    settings = value["settings"]
+    bindings = value["bindings"]
+    if not isinstance(settings, dict) or not isinstance(bindings, dict):
+        raise ValueError("用户配置里的按键或语音数据格式不正确。")
+    for fields, row in (
+        (remote_settings.CONFIG_FIELDS, settings),
+        (remote_settings.BINDING_FIELDS, bindings),
+    ):
+        remote_settings.validate(
+            {"schema": 1, "records": {key: row}, "unassigned": {}}, fields)
+    return {
+        "format": USER_CONFIG_FORMAT,
+        "schema_version": USER_CONFIG_SCHEMA_VERSION,
+        "user": {"key": key, "name": name, "profile": profile},
+        "settings": copy.deepcopy(settings),
+        "bindings": copy.deepcopy(bindings),
+        "voice_keys": validate_voice_keys(value["voice_keys"]),
+    }
+
+
+def build_user_configuration(user: dict, settings: dict, bindings: dict,
+                             voice_keys: object = None) -> dict:
+    return validate_user_configuration({
+        "format": USER_CONFIG_FORMAT,
+        "schema_version": USER_CONFIG_SCHEMA_VERSION,
+        "user": dict(user or {}),
+        "settings": copy.deepcopy(settings),
+        "bindings": copy.deepcopy(bindings),
+        "voice_keys": voice_keys if isinstance(voice_keys, list) else [],
+    })
+
+
+def read_user_configuration(path: Path) -> dict:
+    return validate_user_configuration(_read(Path(path)))
+
+
+def write_user_configuration(path: Path, document: dict,
+                             config_root: Path = None) -> None:
+    destination = Path(path).resolve()
+    if config_root is not None and destination.is_relative_to(Path(config_root).resolve()):
+        raise ValueError("请导出到桌面等位置，不能覆盖软件的数据目录。")
+    config._save_json_atomic(destination, validate_user_configuration(document))
 
 
 def build_bundle(profile: str, global_mapping: dict, app_entries: list[dict],

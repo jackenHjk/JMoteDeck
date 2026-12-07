@@ -33,6 +33,13 @@ from .app_constants import (
     _SENDINPUT_CLICK_REPEAT_KINDS,
 )
 
+# 一次物理按键在信号弱时可能被链路拆成多轮 down/up。正常用户不会在
+# 350ms 内连续完成两次独立按键；配置了双击的键保留更短的间隔，避免
+# 把真正的双击手势吃掉。
+_BUTTON_PRESS_CHATTER_MIN_INTERVAL_SECONDS = 0.35
+_BUTTON_PRESS_DOUBLE_CLICK_MIN_INTERVAL_SECONDS = 0.12
+_BUTTON_PRESS_DOWN_STALE_SECONDS = 10.0
+
 
 class ButtonRoutingMixin:
     """Button edge/combo/long-press routing and input injection methods of RC003App."""
@@ -134,6 +141,80 @@ class ButtonRoutingMixin:
                 self._button_gestures.press("mic")
             else:
                 self._button_gestures.release("mic")
+
+    def _button_press_chatter_filtered(
+        self,
+        button_id: str,
+        is_pressed: bool,
+        now: float,
+    ) -> bool:
+        """Collapse chattering logical edges before gesture dispatch.
+
+        Weak-link bursts arrive as several complete down/up cycles for one
+        physical press.  Collapsing them at the gesture boundary keeps every
+        mapped action - including page turns - at one per physical press,
+        without depending on an AEP RSSI reading (Windows often reports none).
+        """
+
+        down_since = self._button_press_down_since
+        ignored = self._button_press_ignored_downs
+        last_at = self._button_press_last_at
+        stale_buttons = [
+            button
+            for button, moment in down_since.items()
+            if now - moment >= _BUTTON_PRESS_DOWN_STALE_SECONDS
+        ]
+        for stale_button in stale_buttons:
+            down_since.pop(stale_button, None)
+            ignored.pop(stale_button, None)
+
+        if not is_pressed:
+            pending = ignored.get(button_id, 0)
+            if pending:
+                if pending == 1:
+                    ignored.pop(button_id, None)
+                else:
+                    ignored[button_id] = pending - 1
+                return True
+            if button_id not in down_since:
+                return True
+            down_since.pop(button_id, None)
+            return False
+
+        if button_id in down_since:
+            # A second down without an intervening up is an auto-repeat or a
+            # duplicate report; it needs no matching up of its own.
+            return True
+
+        previous = last_at.get(button_id)
+        if previous is not None:
+            try:
+                with self._button_mapping_lock:
+                    double_configured = key_mapping.button_action_for(
+                        self._bindings,
+                        button_id,
+                        key_mapping.ButtonTrigger.DOUBLE_CLICK,
+                    ).kind != key_mapping.ActionKind.DISABLED
+            except Exception:  # noqa: BLE001 - malformed mapping fails closed
+                double_configured = False
+            min_interval = (
+                _BUTTON_PRESS_DOUBLE_CLICK_MIN_INTERVAL_SECONDS
+                if double_configured
+                else _BUTTON_PRESS_CHATTER_MIN_INTERVAL_SECONDS
+            )
+            if now - previous < min_interval:
+                ignored[button_id] = ignored.get(button_id, 0) + 1
+                self._diagnostic_trace.emit(
+                    "button_edge_suppressed",
+                    gesture_id=self._diagnostic_trace.current_gesture(button_id) or "",
+                    button_id=str(button_id),
+                    reason="chatter",
+                )
+                return True
+
+        down_since[button_id] = now
+        last_at[button_id] = now
+        return False
 
     def _on_button_event(
         self,
@@ -307,6 +388,12 @@ class ButtonRoutingMixin:
             )
             return
         if raw_mapping_bypassed:
+            return
+        if (
+            button_id != "mic"
+            and self._button_press_chatter_filtered(button_id, is_pressed, now)
+        ):
+            self._apply_pending_settings_if_idle()
             return
         if button_id == "mic" and self._ordinary_mic_gesture_active:
             self._handle_ordinary_mic_edge(event_source, is_pressed)

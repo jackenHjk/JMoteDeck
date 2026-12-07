@@ -1,4 +1,4 @@
-; Inno Setup source for Remote Mic · RC003 (Windows source/build
+﻿; Inno Setup source for Remote Mic · RC003 (Windows source/build
 ; candidate). Unsigned and partially real-device verified - see this
 ; subtree's README.md for the exact capabilities and checks before
 ; treating this as a supported release artifact.
@@ -13,10 +13,15 @@
 ;   - No [Tasks]/[Icons] entry adds login startup. The installed app exposes
 ;     an explicit per-user option and uninstall removes only its owned value.
 ;   - This INSTALLER SCRIPT never installs, configures, silently modifies,
-;     or removes VB-CABLE or any other driver, and never elevates itself to
-;     do so, during install OR uninstall (XRBM-031 RETRY 1 item 5 - this
-;     comment previously and incorrectly claimed VB-CABLE was never
-;     referenced anywhere in this project at all). The application frozen
+;     or removes VB-CABLE, and never elevates itself to do so, during install
+;     OR uninstall (XRBM-031 RETRY 1 item 5 - this comment previously and
+;     incorrectly claimed VB-CABLE was never referenced anywhere in this
+;     project at all). The only driver cleanup it triggers is at uninstall:
+;     it asks the installed MoteDeck.exe (the same HID-helper maintenance
+;     entry point) to remove whichever bundled virtual-input driver -
+;     WinUHid or Interception - is still registered. That removal runs inside
+;     the application and raises its own real Windows UAC prompt; declining
+;     it warns but never blocks the uninstall. The application frozen
 ;     under {#DistDir} (packaged wholesale by the [Files] entry below) DOES
 ;     carry the official, unmodified VB-CABLE Basic package as opaque
 ;     application data, and its OWN "检查与修复" settings page can
@@ -158,6 +163,7 @@ const
   StopOtherLocationRunningExitCode = 23;
   StopOtherSessionRunningExitCode = 24;
   HidHelperAccountUnsupportedExitCode = 25;
+  InputDriverUninstallIncompleteExitCode = 29;
   ErrorAlreadyExists = 183;
   InstallerMaintenanceMutexName = 'Global\RemoteMicRC003_InstallerMaintenance';
   LegacySettingsMutexName = 'Local\RemoteMicRC003_SettingsInstance';
@@ -324,6 +330,15 @@ begin
   Result := FileExists(UpgradeApplicationPath) or
     DirExists(UpgradeInternalPath) or
     FileExists(UpgradeLegacyHelperPath);
+end;
+
+function RuntimeIsRunning(): Boolean;
+begin
+  { 用程序自身持有的互斥体判断“是否真的在运行”，不能看安装目录里有没有
+    文件——升级时旧文件必然存在，那样会把正常升级误判成“旧版仍在运行”。 }
+  Result := CheckForMutexes(
+    LegacySettingsMutexName + ',' + LegacyBridgeMutexName + ',' +
+    LegacyHandoffMutexName);
 end;
 
 function HeldRuntimeExists(): Boolean;
@@ -1209,6 +1224,15 @@ begin
   Started := RunStopApplication(StopScript, False, True, ResultCode);
   if not Started then
   begin
+    { 只有旧版真的在运行才需要关闭它；清理程序起不来（安全软件拦截
+      PowerShell、组策略限制脚本、Add-Type 被禁止）时，若没有运行中的
+      旧版就不该阻断安装。升级时旧版正在运行仍然严格拦截。 }
+    if not RuntimeIsRunning() then
+    begin
+      Log('No running instance: stop script could not be started; continuing.');
+      Result := True;
+      exit;
+    end;
     ErrorMessage :=
       '无法运行旧进程清理程序；安装已停止，以免覆盖仍在使用的文件。';
     Result := False;
@@ -1243,11 +1267,36 @@ begin
     ErrorMessage :=
       'MoteDeck没有完全退出。请处理旧版窗口并完全退出后重试；安装尚未修改文件。'
   else if ResultCode = StopProbeFailedExitCode then
+  begin
+    { 进程身份读不到时清理脚本会返回 21（典型场景是应用自己以管理员
+      身份启动的语音子进程）。只要没有任何实例互斥体，就说明当前桌面
+      没有正在使用的旧版，应当继续安装，而不是把用户困在“重启 Windows
+      再试”。只有确认实例仍在运行时才保留原来的阻断提示。 }
+    if not RuntimeIsRunning() then
+    begin
+      Log('No running instance: continuing after unconfirmed stop probe.');
+      Result := True;
+      exit;
+    end;
     ErrorMessage :=
-      '无法确认旧版状态。请完全退出MoteDeck或重启 Windows 后重试；安装尚未修改文件。'
+      '无法确认旧版状态。请完全退出MoteDeck或重启 Windows 后重试；安装尚未修改文件。';
+  end
   else
+  begin
+    { 未知退出码说明清理脚本自身异常退出（被杀软拦截、组策略禁用脚本、
+      WMI 不可用等），并不是“旧版没有退出”。没有运行中的旧版就继续安装；
+      旧版确实在运行时才把真实退出码报出来并写入安装日志，便于定位。 }
+    Log('Stop script returned unexpected exit code ' + IntToStr(ResultCode));
+    if not RuntimeIsRunning() then
+    begin
+      Log('No running instance: continuing after unexpected stop exit code.');
+      Result := True;
+      exit;
+    end;
     ErrorMessage :=
-      'MoteDeck没有完全退出。请完全退出后重试；安装尚未修改文件。';
+      '安装前清理程序异常退出（退出码 ' + IntToStr(ResultCode) +
+      '），可能是安全软件或组策略限制了 PowerShell。请查看安装日志；安装尚未修改文件。';
+  end;
   Result := False;
 end;
 
@@ -1256,6 +1305,7 @@ var
   ResultCode: Integer;
   Started: Boolean;
 begin
+  ResultCode := -1;
   Started := RunStopApplication(StopScript, False, False, ResultCode);
   if Started and (ResultCode = 0) then
   begin
@@ -1281,12 +1331,31 @@ begin
       mbError,
       MB_OK
     )
+  else if ResultCode = StopUnsafeToContinueExitCode then
+    MsgBox(
+      'MoteDeck没有完全退出。请完全退出后重新卸载。',
+      mbError,
+      MB_OK
+    )
   else
+  begin
+    { 21 或未知退出码说明清理脚本本身没跑完（解析失败、被安全软件拦截、
+      组策略禁用脚本等），不能据此认定“程序没有退出”。与安装共用同一条
+      原则：没有确认实例在运行就继续卸载，避免出现 0.3.4 那样无论程序
+      是否运行都永远卸不掉的情况。 }
+    if not RuntimeIsRunning() then
+    begin
+      Log('No running instance: continuing uninstall after stop exit code ' +
+        IntToStr(ResultCode));
+      Result := True;
+      exit;
+    end;
     MsgBox(
       'MoteDeck没有完全退出。请完全退出后重新卸载。',
       mbError,
       MB_OK
     );
+  end;
   Result := False;
 end;
 
@@ -1477,14 +1546,21 @@ begin
   StopScript := ExpandConstant('{app}\stop-app.ps1');
   if not FileExists(StopScript) then
   begin
-    MsgBox(
-      '无法找到MoteDeck进程清理程序。卸载尚未开始，请修复或重新安装当前版本后重试。',
-      mbError,
-      MB_OK
-    );
-    ReleaseInstallerMaintenanceMutex;
-    Result := False;
-    exit;
+    { 安装目录被清理工具动过时，只要没有运行中的实例就不该阻断卸载；
+      清理程序缺失且实例确实在运行时才要求修复安装。 }
+    if not RuntimeIsRunning() then
+      Log('stop-app.ps1 is missing; no running instance: continuing uninstall.')
+    else
+    begin
+      MsgBox(
+        '无法找到MoteDeck进程清理程序。卸载尚未开始，请修复或重新安装当前版本后重试。',
+        mbError,
+        MB_OK
+      );
+      ReleaseInstallerMaintenanceMutex;
+      Result := False;
+      exit;
+    end;
   end;
 
   if not StopApplicationForUninstall(StopScript) then
@@ -1513,20 +1589,34 @@ begin
   if not RunApplicationMaintenance('--uninstall-hid-helper', ResultCode) then
   begin
     if ResultCode = HidHelperAccountUnsupportedExitCode then
+    begin
       MsgBox(
         '当前 Windows 账号不能移除管理员按键组件。请登录原管理员账号后重试；在 UAC 中临时输入另一个管理员账号无效。',
         mbError,
         MB_OK
+      );
+      ReleaseLegacyRuntimeBarriers;
+      ReleaseInstallerMaintenanceMutex;
+      Result := False;
+    end
+    else if ResultCode = InputDriverUninstallIncompleteExitCode then
+      { 驱动没卸干净不能反过来卡住卸载：提示后继续，用户可以重跑卸载重试。 }
+      MsgBox(
+        '虚拟按键驱动未能完全卸载（可能取消了管理员授权）。卸载将继续；如需彻底清理，请重新运行卸载并允许管理员授权。',
+        mbInformation,
+        MB_OK
       )
     else
+    begin
       MsgBox(
         '管理员按键组件未能移除，卸载尚未开始。请确认管理员权限后重试。',
         mbError,
         MB_OK
       );
-    ReleaseLegacyRuntimeBarriers;
-    ReleaseInstallerMaintenanceMutex;
-    Result := False;
+      ReleaseLegacyRuntimeBarriers;
+      ReleaseInstallerMaintenanceMutex;
+      Result := False;
+    end;
   end;
 end;
 

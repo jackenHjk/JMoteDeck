@@ -148,6 +148,26 @@ class PresetStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             presets.validate_mapping(stray, self.profile)
 
+    def test_focus_composite_and_close_actions_survive_snapshot(self):
+        # 新版动作（聚焦输入框带 focus_mode/focus_point、组合动作带 steps、
+        # 关闭应用带 close_mode）不能被校验当成未知字段拒掉，否则全局布局
+        # 里只要有一个这样的动作，添加应用配置就报「按键动作格式无效」。
+        self.bindings["secondary_bindings"]["ok"] = {"double_click": {
+            "kind": "focus_input", "keys": [], "focus_mode": "point",
+            "focus_point": [0.5, 0.88]}}
+        self.bindings["bindings"]["menu"] = {"kind": "close_application", "keys": [],
+                                             "close_mode": "current"}
+        self.bindings["bindings"]["home"] = {"kind": "composite", "steps": [
+            {"kind": "open_application", "keys": [], "target": "control.exe"},
+            {"kind": "focus_input", "keys": [], "focus_mode": "auto"}]}
+        mapping = presets.snapshot(self.bindings, self.profile)
+        presets.validate_mapping(mapping, self.profile)
+        identity = self.store.ensure_app("控制面板", self.profile, "control.exe", mapping)
+        saved = self.store.get(identity)["mapping"]
+        self.assertEqual(saved["secondary_bindings"]["ok"]["double_click"]["focus_mode"], "point")
+        self.assertEqual(saved["bindings"]["menu"]["close_mode"], "current")
+        self.assertEqual(len(saved["bindings"]["home"]["steps"]), 2)
+
     def test_supported_profiles_and_device_compatibility(self):
         for profile in presets.PROFILES:
             mapping = presets.snapshot(config.default_key_bindings(profile), profile)

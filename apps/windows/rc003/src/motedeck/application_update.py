@@ -16,7 +16,9 @@ import logging
 import os
 import re
 import socket
+import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,6 +40,7 @@ RELEASES_API_URL = (
 WEBSITE_URL = f"https://{REPOSITORY_OWNER.lower()}.github.io/{REPOSITORY_NAME}/"
 WEBSITE_GUIDE_URL = f"{WEBSITE_URL}#guide"
 AUTHOR_URL = f"https://github.com/{REPOSITORY_OWNER}"
+FORK_REPOSITORY_URL = "https://github.com/jackenHjk/JMoteDeck"
 LICENSE_URL = f"https://github.com/{REPOSITORY_SLUG}/blob/main/LICENSE.md"
 
 NETWORK_TIMEOUT_SECONDS = 10.0
@@ -57,6 +60,12 @@ _ALLOWED_NETWORK_HOSTS = frozenset(
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
+        # 发布说明里的图片会重定向到这些 GitHub 图片 CDN。
+        "raw.githubusercontent.com",
+        "user-images.githubusercontent.com",
+        "private-user-images.githubusercontent.com",
+        "camo.githubusercontent.com",
+        "github-production-user-asset-6210df.s3.amazonaws.com",
     }
 )
 _VERSION_TEXT_PATTERN = (
@@ -70,10 +79,6 @@ _VERSION_PATTERN = re.compile(
     r"(?P<minor>0|[1-9][0-9]*)\."
     r"(?P<patch>0|[1-9][0-9]*)"
     r"(?:-candidate(?:\.(?P<candidate>0|[1-9][0-9]*))?)?$"
-)
-_INSTALLER_PATTERN = re.compile(
-    rf"^(?:MoteDeckSetup|MiOpentionSetup|RemoteMicRC003Setup)-"
-    rf"(?P<version>{_VERSION_TEXT_PATTERN})-unsigned\.exe$"
 )
 _PORTABLE_PATTERN = re.compile(
     rf"^(?:MoteDeck|RemoteMicRC003)-(?P<version>{_VERSION_TEXT_PATTERN})-portable-unsigned\.zip$"
@@ -91,6 +96,35 @@ _PLUGIN_VERSIONED_PATTERN = re.compile(
 )
 _PLUGIN_FIXED_ASSET_NAME = "MoteDeck2Vokie.zip"
 MAX_PLUGIN_PACKAGE_BYTES = 32 * 1024 * 1024
+
+# 更新说明里允许加载的图片域名：GitHub 自带附件与图片 CDN。
+# 其它域名的图片一律忽略，不在更新弹窗里发起网络请求。
+RELEASE_IMAGE_HOSTS = frozenset(
+    {
+        "github.com",
+        "raw.githubusercontent.com",
+        "user-images.githubusercontent.com",
+        "private-user-images.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "camo.githubusercontent.com",
+        "github-production-user-asset-6210df.s3.amazonaws.com",
+    }
+)
+_MARKDOWN_IMAGE_PATTERN = re.compile(
+    r"!\[[^\]]*\]\(\s*<?(?P<url>https://[^\s)>]+)>?(?:\s+\"[^\"]*\")?\s*\)"
+)
+_HTML_IMAGE_PATTERN = re.compile(
+    r"<img\b[^>]*?\bsrc\s*=\s*(?P<quote>[\"'])(?P<url>https://[^\"']+)(?P=quote)[^>]*>",
+    re.IGNORECASE,
+)
+_HEADING_LINE_PATTERN = re.compile(r"^\s{0,3}(?P<level>#{1,6})\s+(?P<text>.*?)\s*#*\s*$")
+_BULLET_LINE_PATTERN = re.compile(r"^\s{0,6}[-*+]\s+(?P<text>.*\S)\s*$")
+_ORDERED_LINE_PATTERN = re.compile(
+    r"^\s{0,6}(?P<number>\d{1,3})[.)]\s+(?P<text>.*\S)\s*$"
+)
+# 安装器启动后等待其退出的清理线程：结束后删除安装包，失败时重试。
+_INSTALLER_DELETE_RETRIES = 120
+MAX_RELEASE_IMAGE_BYTES = 8 * 1024 * 1024
 
 
 class ApplicationUpdateError(RuntimeError):
@@ -166,7 +200,8 @@ class ApplicationRelease:
     notes: str
     installer: Optional[ReleaseAsset]
     portable: Optional[ReleaseAsset]
-    manifest: ReleaseAsset
+    # 校验清单是可选的；缺失时只依赖 GitHub 返回的文件摘要（如果有）。
+    manifest: Optional[ReleaseAsset]
 
     def package_for(self, kind: PackageKind) -> ReleaseAsset:
         if kind is PackageKind.INSTALLER and self.installer is not None:
@@ -308,6 +343,167 @@ def parse_application_version(value: str) -> ApplicationVersion:
             else None
         ),
     )
+
+
+def _normalize_release_notes_markdown(text: str) -> str:
+    """把发布说明收拾成适合弹窗宽度显示的 Markdown。
+
+    Qt 的 Markdown 渲染会把 # 标题放大到 2 倍字号，列表整体右移约 40px，
+    弹窗里显得很乱，因此：
+    - 标题统一降为加粗行；
+    - 无序列表改成「• 内容」的普通段落，用行尾两空格保留换行，左对齐；
+    - 有序列表转义序号，避免再被识别成缩进列表。
+    """
+    lines: list[str] = []
+    for line in text.splitlines():
+        heading = _HEADING_LINE_PATTERN.match(line)
+        if heading is not None:
+            title = heading.group("text").strip()
+            lines.append(f"**{title}**" if title else "")
+            continue
+        bullet = _BULLET_LINE_PATTERN.match(line)
+        if bullet is not None:
+            lines.append(f"• {bullet.group('text').strip()}  ")
+            continue
+        ordered = _ORDERED_LINE_PATTERN.match(line)
+        if ordered is not None:
+            lines.append(
+                f"{ordered.group('number')}\\. {ordered.group('text').strip()}  "
+            )
+            continue
+        lines.append(line.rstrip())
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def split_release_notes(notes: object) -> tuple[str, str]:
+    """Split one release body into (image URL, notes without that image).
+
+    GitHub release notes may embed a screenshot through markdown or raw HTML;
+    the update dialog shows the first one above the text. Images hosted outside
+    GitHub's own asset/CDN domains are ignored instead of being fetched.
+    """
+    text = str(notes or "")
+    for pattern in (_MARKDOWN_IMAGE_PATTERN, _HTML_IMAGE_PATTERN):
+        for match in pattern.finditer(text):
+            url = match.group("url").strip()
+            try:
+                _require_https_host(url, RELEASE_IMAGE_HOSTS)
+            except ApplicationUpdateError:
+                continue
+            cleaned = (text[:match.start()] + text[match.end():])
+            # 图片独占一个 HTML 段落后会留下空标签，一并收起。
+            cleaned = re.sub(r"<p>\s*</p>", "", cleaned, flags=re.IGNORECASE)
+            return url, _normalize_release_notes_markdown(cleaned)
+    return "", _normalize_release_notes_markdown(text)
+
+
+_BOLD_ONLY_LINE_PATTERN = re.compile(r"\*\*(.+)\*\*")
+_INLINE_CODE_PATTERN = re.compile(r"`([^`]+)`")
+_INLINE_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_INLINE_BOLD_PATTERN = re.compile(r"\*\*(.+?)\*\*")
+
+
+def _escape_html(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _inline_markdown_to_html(text: str) -> str:
+    escaped = _escape_html(text)
+    escaped = _INLINE_CODE_PATTERN.sub(
+        r"<span style=\"font-family:'Cascadia Mono'\">\1</span>", escaped
+    )
+    escaped = _INLINE_LINK_PATTERN.sub(r'<a href="\2">\1</a>', escaped)
+    return _INLINE_BOLD_PATTERN.sub(r"<b>\1</b>", escaped)
+
+
+def render_release_notes_html(notes: object) -> str:
+    """把发布说明渲染成带段距的简单 HTML，供弹窗以 RichText 显示。
+
+    Markdown 在 Qt 里所有段落间距都是 0，列表还有约 40px 缩进，弹窗里显得很挤；
+    HTML 能直接控制标题/列表的上下间距，段落统一左对齐。
+    """
+    _image_url, markdown = split_release_notes(notes)
+    blocks = re.split(r"\n\s*\n", markdown.strip())
+    parts: list[str] = []
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        if len(lines) == 1:
+            heading = _BOLD_ONLY_LINE_PATTERN.fullmatch(lines[0])
+            if heading is not None:
+                parts.append(
+                    '<p style="margin:14px 0 5px 0; font-size:14px">'
+                    f"<b>{_inline_markdown_to_html(heading.group(1))}</b></p>"
+                )
+                continue
+        for line in lines:
+            parts.append(
+                f'<p style="margin:0 0 5px 0">{_inline_markdown_to_html(line)}</p>'
+            )
+    return "".join(parts)
+
+
+def _image_extension(data: bytes) -> Optional[str]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"BM"):
+        return ".bmp"
+    return None
+
+
+def fetch_release_image(
+    url: str,
+    cache_directory: Path,
+    *,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: float = NETWORK_TIMEOUT_SECONDS,
+) -> Optional[Path]:
+    """下载发布说明里的截图到本地缓存，供弹窗直接读取。
+
+    QML 里的 Image 走 Qt 自己的网络栈（代理、重定向处理都可能和环境不同），
+    实测容易加载失败；复用已经可用的 urllib 下载更稳，成功后直接给本地路径。
+    失败时返回 None，弹窗只是不显示图片。
+    """
+    try:
+        _require_https_host(url, RELEASE_IMAGE_HOSTS)
+    except ApplicationUpdateError:
+        return None
+    if opener is None:
+        opener = _default_open
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    try:
+        cache_directory.mkdir(parents=True, exist_ok=True)
+        for existing in cache_directory.glob(f"{digest}.*"):
+            if existing.is_file() and existing.stat().st_size > 0:
+                return existing
+        data = _fetch_bytes(
+            url,
+            accept="image/*",
+            allowed_final_hosts=RELEASE_IMAGE_HOSTS,
+            maximum_bytes=MAX_RELEASE_IMAGE_BYTES,
+            opener=opener,
+            timeout=timeout,
+        )
+        extension = _image_extension(data)
+        if extension is None:
+            return None
+        destination = cache_directory / f"{digest}{extension}"
+        temp = destination.with_name(destination.name + ".part")
+        temp.write_bytes(data)
+        os.replace(temp, destination)
+        return destination
+    except (ApplicationUpdateError, OSError):
+        _LOGGER.debug("release image download failed", exc_info=True)
+        return None
 
 
 def format_file_size(size: int) -> str:
@@ -473,25 +669,39 @@ def _default_open(request: urllib.request.Request, *, timeout: float):
     return _SAFE_OPENER.open(request, timeout=timeout)
 
 
-def _request(url: str, accept: str) -> urllib.request.Request:
-    return urllib.request.Request(
-        url,
-        headers={
-            "Accept": accept,
-            "User-Agent": "MoteDeck-Updater",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        method="GET",
-    )
+def _request(
+    url: str, accept: str, extra_headers: Optional[dict[str, str]] = None
+) -> urllib.request.Request:
+    headers = {
+        "Accept": accept,
+        "User-Agent": "MoteDeck-Updater",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return urllib.request.Request(url, headers=headers, method="GET")
+
+
+def _rate_limit_message(exc: urllib.error.HTTPError) -> str:
+    headers = getattr(exc, "headers", None)
+    raw = headers.get("X-RateLimit-Reset") if headers is not None else None
+    try:
+        reset = int(raw) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        reset = None
+    if reset is not None and reset > time.time():
+        when = time.strftime("%H:%M", time.localtime(reset))
+        return (
+            f"GitHub 暂时限制了检查或下载次数，请在 {when} 后重试，"
+            "或打开发布页查看。"
+        )
+    return "GitHub 暂时限制了检查或下载次数，请稍后再试，或打开发布页查看。"
 
 
 def _translate_open_error(exc: Exception) -> ApplicationUpdateError:
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in {403, 429}:
-            return ApplicationUpdateError(
-                "rate_limited",
-                "GitHub 暂时限制了检查或下载次数，请稍后再试，或打开发布页查看。",
-            )
+            return ApplicationUpdateError("rate_limited", _rate_limit_message(exc))
         if exc.code == 404:
             return ApplicationUpdateError(
                 "source_unavailable", "GitHub 更新源暂时不可用，请打开发布页确认。"
@@ -552,12 +762,20 @@ def _open_response(
     *,
     opener: Callable[..., Any],
     timeout: float,
+    allow_not_modified: bool = False,
 ):
     try:
         return opener(request, timeout=timeout)
     except ApplicationUpdateError:
         raise
     except Exception as exc:
+        # 条件请求命中缓存时 urllib 会以 HTTPError(304) 形式抛出。
+        if (
+            allow_not_modified
+            and isinstance(exc, urllib.error.HTTPError)
+            and exc.code == 304
+        ):
+            return exc
         translated = _translate_open_error(exc)
         if isinstance(exc, urllib.error.HTTPError):
             try:
@@ -667,6 +885,53 @@ def _parse_asset(item: Any, expected_name: str, maximum_size: int) -> ReleaseAss
     )
 
 
+def _is_installer_name(name: str) -> bool:
+    """只要文件名以 MoteDeckSetup 开头并以 .exe 结尾，就是安装包。"""
+
+    lowered = str(name).casefold()
+    return lowered.startswith("motedecksetup") and lowered.endswith(".exe")
+
+
+def _release_version(tag: object) -> Optional[ApplicationVersion]:
+    """发布 Tag 是版本号的首选来源（允许 v 前缀）。"""
+    if not isinstance(tag, str):
+        return None
+    text = tag.strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:].strip()
+    try:
+        return parse_application_version(text)
+    except ValueError:
+        return None
+
+
+def _version_from_package_name(name: str) -> Optional[ApplicationVersion]:
+    match = re.search(rf"(?P<version>{_VERSION_TEXT_PATTERN})", str(name))
+    if match is None:
+        return None
+    try:
+        return parse_application_version(match.group("version"))
+    except ValueError:
+        return None
+
+
+def _named_package_versions(
+    installer_matches: list[tuple[Any, str]],
+    portable_matches: list[tuple[Any, re.Match[str]]],
+) -> list[ApplicationVersion]:
+    """文件名里能解析出的版本；解析不出的安装包名不算冲突。"""
+
+    by_key: dict[tuple[int, int, int, int, int], ApplicationVersion] = {}
+    for _asset_item, name in installer_matches:
+        parsed = _version_from_package_name(name)
+        if parsed is not None:
+            by_key.setdefault(parsed.sort_key, parsed)
+    for _asset_item, match in portable_matches:
+        parsed = parse_application_version(match.group("version"))
+        by_key.setdefault(parsed.sort_key, parsed)
+    return list(by_key.values())
+
+
 def _parse_release(
     item: Any,
 ) -> tuple[Optional[ApplicationRelease], bool, Optional[ApplicationVersion]]:
@@ -680,7 +945,7 @@ def _parse_release(
     if draft:
         return None, False, None
 
-    installer_matches: list[tuple[Any, re.Match[str]]] = []
+    installer_matches: list[tuple[Any, str]] = []
     portable_matches: list[tuple[Any, re.Match[str]]] = []
     manifest_matches: list[Any] = []
     for asset in assets:
@@ -689,13 +954,12 @@ def _parse_release(
         name = asset.get("name")
         if not isinstance(name, str):
             continue
-        installer_match = _INSTALLER_PATTERN.fullmatch(name)
+        if _is_installer_name(name):
+            installer_matches.append((asset, name))
         portable_match = (
             _PORTABLE_PATTERN.fullmatch(name)
             or _CHINESE_PORTABLE_PATTERN.fullmatch(name)
         )
-        if installer_match is not None:
-            installer_matches.append((asset, installer_match))
         if portable_match is not None:
             portable_matches.append((asset, portable_match))
         if name == "SHA256SUMS.txt":
@@ -704,27 +968,26 @@ def _parse_release(
     recognized = bool(installer_matches or portable_matches)
     if not recognized:
         return None, False, None
-    version_hints = [
-        parse_application_version(match.group("version"))
-        for _asset_item, match in (*installer_matches, *portable_matches)
-    ]
-    version_hint = max(version_hints) if version_hints else None
+    version = _release_version(item.get("tag_name"))
+    if version is None:
+        named_versions = _named_package_versions(installer_matches, portable_matches)
+        version = max(named_versions) if named_versions else None
+    version_hint = version
     if (
         len(installer_matches) > 1
         or len(portable_matches) > 1
-        or len(manifest_matches) != 1
+        or len(manifest_matches) > 1
     ):
         return None, True, version_hint
-
-    package_versions = {
-        match.group("version")
-        for _asset_item, match in (*installer_matches, *portable_matches)
-    }
-    if len(package_versions) != 1:
+    if version is None:
+        return None, True, None
+    # 更新只认 MoteDeckSetup 安装包；旧发布里只有便携包时按不完整处理，
+    # 避免悄悄退回更旧的安装包。
+    if not installer_matches:
         return None, True, version_hint
-    try:
-        version = parse_application_version(package_versions.pop())
-    except ValueError:
+
+    named_versions = _named_package_versions(installer_matches, portable_matches)
+    if len(named_versions) > 1:
         return None, True, version_hint
     if prerelease != version.is_prerelease:
         return None, True, version
@@ -734,12 +997,12 @@ def _parse_release(
         return None, True, version
     try:
         _validate_release_page_url(release_url)
-        # Both layouts stay supported: a release may ship the installer, the
-        # portable ZIP, or both. At most one of each is accepted above.
+        # 只要求一个 MoteDeckSetup 安装包；校验清单是可选的，
+        # 便携包继续兼容旧发布，但新版更新只取安装器。
         installer = (
             _parse_asset(
                 installer_matches[0][0],
-                installer_matches[0][0]["name"],
+                installer_matches[0][1],
                 MAX_PACKAGE_BYTES,
             )
             if installer_matches else None
@@ -752,8 +1015,9 @@ def _parse_release(
             )
             if portable_matches else None
         )
-        manifest = _parse_asset(
-            manifest_matches[0], "SHA256SUMS.txt", MAX_MANIFEST_BYTES
+        manifest = (
+            _parse_asset(manifest_matches[0], "SHA256SUMS.txt", MAX_MANIFEST_BYTES)
+            if manifest_matches else None
         )
     except ApplicationUpdateError:
         return None, True, version
@@ -861,23 +1125,92 @@ def _next_release_page(response: Any, page: int, repository_path: str) -> tuple[
     return url, repository_path
 
 
-def _fetch_release_list(*, opener: Callable[..., Any], timeout: float) -> list[Any]:
+def _load_release_list_cache(
+    cache_path: Optional[Path],
+) -> tuple[list[Any], dict[str, str]]:
+    """读取发布列表缓存；返回 (上次完整列表, 条件请求头)。"""
+
+    if cache_path is None:
+        return [], {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], {}
+    if not isinstance(data, dict):
+        return [], {}
+    payload = data.get("payload")
+    if not isinstance(payload, list):
+        return [], {}
+    headers: dict[str, str] = {}
+    etag = data.get("etag")
+    modified = data.get("last_modified")
+    if isinstance(etag, str) and etag:
+        headers["If-None-Match"] = etag
+    if isinstance(modified, str) and modified:
+        headers["If-Modified-Since"] = modified
+    return payload, headers
+
+
+def _save_release_list_cache(
+    cache_path: Optional[Path],
+    etag: str,
+    modified: str,
+    payload: list[Any],
+) -> None:
+    if cache_path is None or not (etag or modified):
+        return
+    data = {"payload": payload, "etag": etag, "last_modified": modified}
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = cache_path.with_name(cache_path.name + ".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, cache_path)
+    except OSError:
+        _LOGGER.debug("release list cache write failed", exc_info=True)
+
+
+def _remote_cache_headers(response: Any) -> tuple[str, str]:
+    headers = getattr(response, "headers", None)
+    etag = headers.get("ETag") if headers is not None else None
+    modified = headers.get("Last-Modified") if headers is not None else None
+    return (
+        etag if isinstance(etag, str) else "",
+        modified if isinstance(modified, str) else "",
+    )
+
+
+def _fetch_release_list(
+    *, opener: Callable[..., Any], timeout: float, cache_path: Optional[Path] = None
+) -> list[Any]:
+    cached_payload, cache_headers = _load_release_list_cache(cache_path)
     url: Optional[str] = RELEASES_API_URL
     repository_path = urllib.parse.urlsplit(RELEASES_API_URL).path
     deadline = time.monotonic() + timeout
     received = 0
     payload: list[Any] = []
     identities: dict[int, tuple[int, int]] = {}
+    cache_etag = ""
+    cache_modified = ""
     for page in range(1, MAX_RELEASE_PAGES + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _raise("timeout", "GitHub 请求超时，请稍后重试。")
         _require_https_host(url, frozenset({"api.github.com"}))
         response = _open_response(
-            _request(url, "application/vnd.github+json"),
+            _request(
+                url,
+                "application/vnd.github+json",
+                cache_headers if page == 1 else None,
+            ),
             opener=opener, timeout=timeout if page == 1 else min(timeout, remaining),
+            allow_not_modified=page == 1,
         )
         try:
+            if page == 1 and _response_status(response) == 304:
+                # 条件请求命中缓存：304 不计入 GitHub 速率限制。
+                if cached_payload:
+                    return cached_payload
+                _raise("invalid_response", "GitHub 返回了无法识别的更新信息。")
             raw = _read_limited_response(
                 response, request_url=url, allowed_final_hosts=frozenset({"api.github.com"}),
                 maximum_bytes=MAX_RELEASES_RESPONSE_BYTES - received, deadline=deadline,
@@ -902,10 +1235,15 @@ def _fetch_release_list(*, opener: Callable[..., Any], timeout: float) -> list[A
                         continue
                     identities[identity] = (len(payload), page)
                 payload.append(item)
+            if page == 1:
+                cache_etag, cache_modified = _remote_cache_headers(response)
             url, repository_path = _next_release_page(response, page, repository_path)
         finally:
             _close_response(response)
         if url is None:
+            _save_release_list_cache(
+                cache_path, cache_etag, cache_modified, payload
+            )
             return payload
     _raise("invalid_response", "GitHub 发布列表超过检查上限，请打开发布页确认。")
 
@@ -915,6 +1253,7 @@ def check_for_update(
     *,
     opener: Callable[..., Any] = _default_open,
     timeout: float = NETWORK_TIMEOUT_SECONDS,
+    cache_path: Optional[Path] = None,
 ) -> ApplicationUpdateCheck:
     try:
         current = parse_application_version(current_version)
@@ -922,7 +1261,9 @@ def check_for_update(
         raise ApplicationUpdateError(
             "invalid_local_version", "当前程序版本无法识别，不能安全比较更新。"
         ) from exc
-    payload = _fetch_release_list(opener=opener, timeout=timeout)
+    payload = _fetch_release_list(
+        opener=opener, timeout=timeout, cache_path=cache_path
+    )
     release = _select_release(payload, current, maximum_count=MAX_RELEASE_COUNT * MAX_RELEASE_PAGES)
     if release.version > current:
         outcome = UpdateCheckOutcome.UPDATE_AVAILABLE
@@ -1059,7 +1400,7 @@ def _remove_partial(path: Path) -> None:
 def _existing_file_is_valid(
     path: Path,
     asset: ReleaseAsset,
-    expected_sha256: str,
+    expected_sha256: Optional[str],
     cancel_event: Any,
 ) -> bool:
     if not path.exists():
@@ -1074,16 +1415,16 @@ def _existing_file_is_valid(
             "file_unavailable", "无法检查已有更新包，请检查目录权限。"
         ) from exc
     actual = _sha256_file(path, cancel_event)
-    return actual == expected_sha256 and (
-        asset.github_sha256 is None or actual == asset.github_sha256
-    )
+    if expected_sha256 is not None and actual != expected_sha256:
+        return False
+    return asset.github_sha256 is None or actual == asset.github_sha256
 
 
 def _download_asset(
     asset: ReleaseAsset,
     part_path: Path,
     *,
-    expected_sha256: str,
+    expected_sha256: Optional[str],
     opener: Callable[..., Any],
     timeout: float,
     cancel_event: Any,
@@ -1135,7 +1476,7 @@ def _download_asset(
     if received != asset.size:
         _raise("incomplete_download", "更新包下载不完整，临时文件已清理。")
     actual_sha256 = digest.hexdigest()
-    if actual_sha256 != expected_sha256:
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
         _raise("checksum_mismatch", "更新包 SHA-256 校验失败，临时文件已清理。")
     if asset.github_sha256 is not None and actual_sha256 != asset.github_sha256:
         _raise("digest_mismatch", "更新包与 GitHub 摘要不一致，临时文件已清理。")
@@ -1169,19 +1510,21 @@ def download_update_package(
         if asset is release.installer
         else PackageKind.PORTABLE
     )
-    manifest_data = _fetch_bytes(
-        release.manifest.download_url,
-        accept="application/octet-stream",
-        allowed_final_hosts=_ALLOWED_NETWORK_HOSTS,
-        maximum_bytes=MAX_MANIFEST_BYTES,
-        opener=opener,
-        timeout=timeout,
-        cancel_event=cancel_event,
-    )
-    if len(manifest_data) != release.manifest.size:
-        _raise("size_mismatch", "SHA256SUMS.txt 大小与发布信息不一致。")
-    _verify_bytes_digest(manifest_data, release.manifest.github_sha256)
-    expected_sha256 = _parse_manifest(manifest_data, release)[asset.name]
+    expected_sha256: Optional[str] = None
+    if release.manifest is not None:
+        manifest_data = _fetch_bytes(
+            release.manifest.download_url,
+            accept="application/octet-stream",
+            allowed_final_hosts=_ALLOWED_NETWORK_HOSTS,
+            maximum_bytes=MAX_MANIFEST_BYTES,
+            opener=opener,
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
+        if len(manifest_data) != release.manifest.size:
+            _raise("size_mismatch", "SHA256SUMS.txt 大小与发布信息不一致。")
+        _verify_bytes_digest(manifest_data, release.manifest.github_sha256)
+        expected_sha256 = _parse_manifest(manifest_data, release)[asset.name]
 
     directory = Path(destination_directory)
     try:
@@ -1223,3 +1566,57 @@ def download_update_package(
         _remove_partial(part_path)
         raise
     return ApplicationUpdateDownload(release, kind, final_path, False)
+
+
+def launch_installer(path: Path) -> None:
+    """Run one verified installer, then delete it once the wizard exits.
+
+    The installer is per-user (``PrivilegesRequired=lowest``), so it starts
+    like any other program without an elevation request, and the returned
+    process handle lets a cleanup thread delete the package after the user
+    finishes (or cancels) the wizard.
+    """
+    source = Path(path)
+    if os.name != "nt":
+        _raise("unsupported_platform", "当前系统不支持自动运行安装程序。")
+    if not source.is_file():
+        _raise("installer_unavailable", "更新包不存在，请重新下载。")
+
+    try:
+        process = subprocess.Popen(
+            [str(source)],
+            cwd=str(source.parent),
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise ApplicationUpdateError(
+            "installer_launch_failed", "无法启动安装程序，更新包已保留。"
+        ) from exc
+    _remove_after_process(process, source)
+
+
+def _remove_after_process(process: Any, source: Path) -> None:
+    """Wait for the installer process, then remove the package it used."""
+
+    def worker() -> None:
+        try:
+            process.wait()
+        except Exception:  # noqa: BLE001 - cleanup is best effort
+            _LOGGER.debug("installer wait failed", exc_info=True)
+        for _attempt in range(_INSTALLER_DELETE_RETRIES):
+            try:
+                source.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                # 安装向导刚退出时文件仍可能被占用，稍后再试。
+                time.sleep(1)
+        try:
+            source.parent.rmdir()
+        except OSError:
+            pass
+
+    threading.Thread(
+        target=worker, name="motedeck-installer-cleanup", daemon=True
+    ).start()

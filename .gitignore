@@ -20,3 +20,4 @@ docs/*
 !docs/screenshots/settings-connection.png
 !docs/screenshots/settings-buttons.png
 AGENTS.md
+.github-token.local

@@ -9,7 +9,7 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from motedeck import audio_output, bridge_launcher, config, device_catalog, hotkey, key_mapping, logging_setup, settings_ui, single_instance
+from motedeck import audio_output, bridge_launcher, config, device_catalog, hotkey, key_mapping, logging_setup, mouse_macro, settings_ui, single_instance
 from motedeck.settings_ui import (
     LAUNCH_ALREADY_RUNNING_TEXT,
     LAUNCH_NOT_STARTED_TEXT,
@@ -103,6 +103,7 @@ class DisplayRoundTripTests(unittest.TestCase):
         self.assertNotIn("打开 Codex", flattened)
         self.assertNotIn("打开 Claude", flattened)
         self.assertIn("启动应用", flattened)
+        self.assertIn("关闭应用", flattened)
         mouse_group = dict(settings_ui.ACTION_OPTION_GROUPS)["鼠标操作"]
         self.assertEqual(
             mouse_group[:6],
@@ -1125,6 +1126,208 @@ class DescribeLogOpenResultTests(unittest.TestCase):
         )
         text = describe_log_open_result(result)
         self.assertIn("no shell association available", text)
+
+
+class CompositeActionDisplayTests(unittest.TestCase):
+    def test_focus_input_display_round_trip(self):
+        action = key_mapping.ButtonAction(key_mapping.ActionKind.FOCUS_INPUT)
+        text = _action_to_display(action)
+        self.assertEqual(text, "聚焦输入框")
+        self.assertTrue(settings_ui.is_focus_input_action_text(text))
+        self.assertEqual(_display_to_action(text).kind, key_mapping.ActionKind.FOCUS_INPUT)
+
+    def test_focus_point_display_round_trip(self):
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.FOCUS_INPUT,
+            focus_mode=key_mapping.FOCUS_MODE_POINT,
+            focus_point=(0.32, 0.78),
+        )
+        text = _action_to_display(action)
+        self.assertIn("记录位置", text)
+        restored = _display_to_action(text)
+        self.assertEqual(restored.kind, key_mapping.ActionKind.FOCUS_INPUT)
+        self.assertEqual(restored.focus_mode, key_mapping.FOCUS_MODE_POINT)
+        self.assertAlmostEqual(restored.focus_point[0], 0.32)
+        self.assertAlmostEqual(restored.focus_point[1], 0.78)
+
+    def test_composite_with_focus_step_round_trip(self):
+        focus = key_mapping.ButtonAction(
+            key_mapping.ActionKind.FOCUS_INPUT,
+            focus_mode=key_mapping.FOCUS_MODE_POINT,
+            focus_point=(0.3, 0.8),
+        )
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE, steps=(focus,)
+        )
+        text = _action_to_display(action)
+        self.assertEqual(_display_to_action(text), action)
+
+    def test_close_application_round_trips_both_modes(self):
+        specified = key_mapping.ButtonAction(
+            key_mapping.ActionKind.CLOSE_APPLICATION,
+            target="chrome.exe",
+            close_mode=key_mapping.CLOSE_MODE_SPECIFIED,
+        )
+        text = _action_to_display(specified)
+        self.assertEqual(text, "关闭指定应用：chrome.exe")
+        self.assertEqual(_display_to_action(text), specified)
+
+        current = key_mapping.ButtonAction(
+            key_mapping.ActionKind.CLOSE_APPLICATION,
+            close_mode=key_mapping.CLOSE_MODE_CURRENT,
+        )
+        text = _action_to_display(current)
+        self.assertEqual(text, "关闭当前应用")
+        self.assertEqual(_display_to_action(text), current)
+
+    def test_close_application_choice_requires_a_mode(self):
+        self.assertTrue(settings_ui.is_close_application_choice_text("关闭应用"))
+        self.assertFalse(
+            settings_ui.is_close_application_choice_text("关闭当前应用")
+        )
+        self.assertIn(
+            "请先选择要关闭的应用程序",
+            settings_ui.button_action_validation_message(
+                "up", "single_click", "关闭应用"
+            ),
+        )
+
+    def test_composite_with_close_step_round_trip(self):
+        # 组合动作里可以嵌套「关闭应用」（当前 / 指定两种方式）。
+        current = key_mapping.ButtonAction(
+            key_mapping.ActionKind.CLOSE_APPLICATION,
+            close_mode=key_mapping.CLOSE_MODE_CURRENT,
+        )
+        specified = key_mapping.ButtonAction(
+            key_mapping.ActionKind.CLOSE_APPLICATION,
+            target="notepad.exe",
+            close_mode=key_mapping.CLOSE_MODE_SPECIFIED,
+        )
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=(
+                key_mapping.ButtonAction(
+                    key_mapping.ActionKind.OPEN_APPLICATION, target="chrome.exe"
+                ),
+                current,
+                specified,
+            ),
+        )
+        text = _action_to_display(action)
+        self.assertIn("关闭当前应用", text)
+        self.assertEqual(_display_to_action(text), action)
+        self.assertIn(
+            "close_application",
+            [kind for kind, _, _ in settings_ui.composite_step_catalog()],
+        )
+
+    def test_composite_display_round_trip(self):
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=(
+                key_mapping.ButtonAction(
+                    key_mapping.ActionKind.OPEN_APPLICATION, target="chrome.exe"
+                ),
+                key_mapping.ButtonAction(key_mapping.ActionKind.FOCUS_INPUT),
+            ),
+        )
+        text = _action_to_display(action)
+        self.assertTrue(settings_ui.is_composite_action_text(text))
+        restored = _display_to_action(text)
+        self.assertEqual(restored.kind, key_mapping.ActionKind.COMPOSITE)
+        self.assertEqual(restored.steps, action.steps)
+
+    def test_composite_with_mouse_macro_round_trip(self):
+        macro = mouse_macro.action_for_steps(
+            [
+                {"kind": "move", "x": 240, "y": 180, "duration_ms": 20},
+                {"kind": "click", "button": "left"},
+            ],
+            "签到点击",
+        )
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=(key_mapping.ButtonAction(key_mapping.ActionKind.RETURN), macro),
+        )
+        text = _action_to_display(action)
+        self.assertIn("录制鼠标路径：签到点击", text)
+        restored = _display_to_action(text)
+        self.assertEqual(restored, action)
+        self.assertIn(
+            "mouse_macro",
+            [kind for kind, _, _ in settings_ui.composite_step_catalog()],
+        )
+
+    def test_composite_note_display_and_round_trip(self):
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=(
+                key_mapping.ButtonAction(
+                    key_mapping.ActionKind.OPEN_APPLICATION, target="chrome.exe"
+                ),
+            ),
+            composite_name="签到流程",
+        )
+        text = _action_to_display(action)
+        self.assertEqual(text, "组合动作：签到流程")
+        self.assertEqual(action.to_dict()["composite_name"], "签到流程")
+        restored = _display_to_action(text)
+        self.assertEqual(restored.composite_name, "签到流程")
+        self.assertEqual(restored.steps, action.steps)
+
+    def test_mouse_macro_rename_syncs_registered_composites(self):
+        macro = mouse_macro.action_for_steps(
+            [
+                {"kind": "move", "x": 120, "y": 80, "duration_ms": 20},
+                {"kind": "click", "button": "left"},
+            ],
+            "旧名称",
+        )
+        unnamed = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE, steps=(macro,)
+        )
+        named = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=(macro,),
+            composite_name="签到流程",
+        )
+        old_text = _action_to_display(unnamed)
+        named_text = _action_to_display(named)
+        renamed = settings_ui.rename_mouse_macro_in_composites("旧名称", "新名称")
+
+        self.assertEqual(
+            renamed[old_text], "组合动作：录制鼠标路径：新名称"
+        )
+        self.assertEqual(renamed[named_text], named_text)
+        for text in (renamed[old_text], renamed[named_text]):
+            restored = _display_to_action(text)
+            self.assertEqual(restored.steps[0].mouse_name, "新名称")
+            self.assertEqual(restored.steps[0].mouse_steps, macro.mouse_steps)
+
+    def test_registry_items_expose_saved_configs(self):
+        macro = mouse_macro.action_for_steps(
+            [{"kind": "click", "button": "left"}], "复用点击"
+        )
+        composite = key_mapping.ButtonAction(
+            key_mapping.ActionKind.COMPOSITE,
+            steps=(macro,),
+            composite_name="点击流程",
+        )
+        macro_text = _action_to_display(macro)
+        composite_text = _action_to_display(composite)
+        saved_macros = dict(settings_ui.mouse_macro_registry_items())
+        saved_composites = dict(settings_ui.composite_registry_items())
+        self.assertEqual(saved_macros[macro_text], macro)
+        self.assertEqual(saved_composites[composite_text], composite.steps)
+        self.assertEqual(settings_ui.composite_name_for_text(composite_text), "点击流程")
+
+    def test_new_actions_live_in_the_other_group(self):
+        self.assertEqual(
+            settings_ui.ACTION_OPTION_GROUP_BY_LABEL["聚焦输入框"], "其他"
+        )
+        self.assertEqual(
+            settings_ui.ACTION_OPTION_GROUP_BY_LABEL["组合动作"], "其他"
+        )
 
 
 if __name__ == "__main__":

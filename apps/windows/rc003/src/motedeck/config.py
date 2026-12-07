@@ -482,6 +482,10 @@ def default_config() -> Dict[str, Any]:
         # A portable build offers each exact helper binary once. The explicit
         # device-page action remains available after the automatic prompt.
         "hid_helper_setup_prompted_offer_id": "",
+        # 每个已配对遥控对应的用户名称；按键/语音配置仍由 remote_settings
+        # 按设备 key 分别保存，这里只保存可读的用户备注。
+        "remote_users": {},
+        "auto_switch_remote_user": True,
     }
 
 
@@ -2045,6 +2049,65 @@ def save_settings_pair(
                     "paired settings save failed and config rollback was incomplete"
                 ) from save_exc
         raise
+
+
+def recapture_entity_settings(
+    config_file: Path,
+    bindings_file: Path,
+    entity_key: str,
+    config_view: Dict[str, Any],
+    bindings_view: Dict[str, Any],
+) -> tuple:
+    """把当前按键/语音配置快照写入指定遥控的记录，不改变当前选中的遥控。
+
+    用于「用户列表 → 重新读取」：当前页里看到的就是最新设置，确认后把它
+    整份存进目标用户的 remote_settings 记录；其它用户的记录原样保留。
+    """
+
+    from . import remote_selection, remote_settings
+
+    if Path(config_file).absolute() == Path(bindings_file).absolute():
+        raise ValueError("paired settings paths must be distinct")
+    if not remote_selection.valid_key(entity_key):
+        raise ValueError("invalid entity key")
+    _assert_settings_writable(config_view)
+    _assert_settings_writable(bindings_view)
+    _assert_no_forbidden_keys(config_view)
+    _assert_no_forbidden_keys(bindings_view)
+
+    latest_config = _read_settings_document(config_file)
+    latest_bindings = _read_settings_document(bindings_file)
+    updates = {}
+    for name, document, view, fields in (
+        ("config", latest_config, config_view, remote_settings.CONFIG_FIELDS),
+        ("bindings", latest_bindings, bindings_view, remote_settings.BINDING_FIELDS),
+    ):
+        store = document.get(remote_settings.STORE)
+        if not isinstance(store, dict):
+            store = remote_settings.migrate(document, fields, "")
+        store = remote_settings.validate(store, fields)
+        store["records"][entity_key] = remote_settings.capture(view, fields)
+        updated = dict(document)
+        updated[remote_settings.STORE] = store
+        updated.pop(remote_settings.OWNER, None)
+        updates[name] = updated
+
+    previous_config = _read_file_snapshot(config_file)
+    config_saved = False
+    try:
+        _save_json_atomic(config_file, updates["config"])
+        config_saved = True
+        _save_json_atomic(bindings_file, updates["bindings"])
+    except BaseException as save_exc:
+        if config_saved:
+            try:
+                _restore_file_snapshot(config_file, previous_config)
+            except Exception as rollback_exc:
+                raise ConfigTransactionError(
+                    "recapture failed and config rollback was incomplete"
+                ) from rollback_exc
+        raise
+    return load_config(config_file), load_key_bindings(bindings_file)
 
 
 def _save_json_atomic(path: Path, data: Dict[str, Any]) -> None:

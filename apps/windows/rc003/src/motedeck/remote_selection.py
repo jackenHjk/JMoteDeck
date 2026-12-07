@@ -61,6 +61,45 @@ def container_key(value: object) -> str:
     return hashlib.sha256(b"RemoteMic physical remote v1\0" + container.bytes).hexdigest()
 
 
+_AEP_CONTAINER = "System.Devices.Aep.ContainerId"
+_PNP_CONTAINER = "System.Devices.ContainerId"
+
+
+def _guid_value(value: object) -> object | None:
+    if isinstance(value, (str, uuid.UUID)):
+        return value
+    try:
+        from winrt.system import unbox_guid
+        return unbox_guid(value)
+    except (ImportError, OSError, TypeError, ValueError):
+        return None
+
+
+def device_bound_keys(info: object) -> set[str]:
+    """Digests of both ContainerIds Windows may expose for one device.
+
+    Windows 10/BARROT stacks can diverge the AEP ContainerId (used by the
+    paired-BLE selector) from the PnP ContainerId (used by Raw Input), and a
+    new Bluetooth adapter can change which one is handed to a caller. Either
+    digest still identifies the same physical remote; neither raw GUID ever
+    leaves this process.
+    """
+    properties = getattr(info, "properties", {}) or {}
+    keys = set()
+    for name in (_AEP_CONTAINER, _PNP_CONTAINER):
+        value = properties.get(name)
+        if value is None:
+            continue
+        guid = _guid_value(value)
+        if guid is None:
+            continue
+        try:
+            keys.add(container_key(guid))
+        except SelectionError:
+            continue
+    return keys
+
+
 def valid_key(value: object) -> bool:
     return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 
@@ -284,12 +323,18 @@ def select_paired_device(selection: dict, key: str, paired: list[dict],
 
 
 def candidate_key(info: object) -> str:
-    from winrt.system import unbox_guid
-    properties = getattr(info, "properties", {})
-    value = properties.get("System.Devices.Aep.ContainerId")
+    properties = getattr(info, "properties", {}) or {}
+    value = properties.get(_AEP_CONTAINER)
+    if value is None:
+        # Adapters that do not populate the AEP property still give us the
+        # PnP container for the same physical device.
+        value = properties.get(_PNP_CONTAINER)
     if value is None:
         raise SelectionError("无法读取所选蓝牙设备的身份。")
-    return container_key(value if isinstance(value, (str, uuid.UUID)) else unbox_guid(value))
+    guid = _guid_value(value)
+    if guid is None:
+        raise SelectionError("无法读取所选蓝牙设备的身份。")
+    return container_key(guid)
 
 
 class _PropertyKey(ctypes.Structure):
@@ -377,18 +422,24 @@ def selected_raw_path(paths: list[str], key: str, *, resolve=None, diagnostic: d
     return hid_identity.select_single_device_path(matches)
 
 
-async def _scan_paired() -> list[dict]:
+async def _scan_paired(saved_key: str = "") -> list[dict]:
     from . import ble_transport_winrt, identity
     winrt = ble_transport_winrt._import_winrt()
     selector = winrt.bluetooth_le_device.get_device_selector_from_pairing_state(True)
     devices = await winrt.device_information.find_all_async_aqs_filter_and_additional_properties(
-        selector, ["System.Devices.Aep.ContainerId"])
+        selector, [_AEP_CONTAINER, _PNP_CONTAINER])
     rows = {}
     for info in devices:
         try:
             key = candidate_key(info)
         except (SelectionError, OSError, TypeError, ValueError):
             continue
+        # A new adapter can change which ContainerId the paired-BLE selector
+        # reports. Keep the saved digest for the one physical device whose
+        # *other* ContainerId matches it; never reassign it to a different
+        # device. Nothing raw is persisted or sent to the parent.
+        if valid_key(saved_key) and saved_key != key and saved_key in device_bound_keys(info):
+            key = saved_key
         name = getattr(info, "name", "") or ""
         matches_pro = identity.matches_rc003_name(name)
         matches_std = identity.matches_rc001_name(name)
@@ -433,17 +484,19 @@ async def _scan_paired() -> list[dict]:
 
 
 def scan_main(args: list[str]) -> int:
-    if len(args) != 1 or not args[0]:
+    if len(args) not in (1, 2) or not args[0]:
         return 2
+    saved_key = args[1] if len(args) == 2 and valid_key(args[1]) else ""
     try:
-        rows = asyncio.run(_scan_paired())
+        rows = asyncio.run(_scan_paired(saved_key))
         Path(args[0]).write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
     except Exception:  # no platform identity/exception escapes the disposable scan
         return 1
     return 0
 
 
-def scan_paired(*, cancel_event: threading.Event | None = None) -> list[dict]:
+def scan_paired(*, cancel_event: threading.Event | None = None,
+                active_key: str = "") -> list[dict]:
     from . import windows_diagnostics
     with tempfile.TemporaryDirectory(prefix="remote-mic-devices-") as directory:
         result = Path(directory) / "result.json"
@@ -451,6 +504,8 @@ def scan_paired(*, cancel_event: threading.Event | None = None) -> list[dict]:
         if not getattr(sys, "frozen", False):
             command += ["-m", "motedeck"]
         command += [SCAN_FLAG, str(result)]
+        if valid_key(active_key):
+            command.append(active_key)
         return windows_diagnostics._run_ble_diagnostics_subprocess(
             command, result_path=str(result), cancel_event=cancel_event or threading.Event(),
             timeout=windows_diagnostics.BLE_DISCOVERY_TIMEOUT_SECONDS,

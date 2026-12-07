@@ -3,14 +3,98 @@
 </p>
 
 <p align="center">
-  <a href="https://hzdavy.github.io/MoteDeck/"><img src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-hzdavy.github.io%2FMoteDeck-111111?style=flat-square&logo=githubpages&logoColor=FFFFFF" alt="官网"></a>
-  <a href="https://github.com/HZDavy/MoteDeck/releases/latest"><img src="https://img.shields.io/github/v/release/HZDavy/MoteDeck?style=flat-square&label=release&color=111111&labelColor=55534F" alt="最新版本"></a>
-  <a href="https://github.com/HZDavy/MoteDeck/releases"><img src="https://img.shields.io/github/downloads/HZDavy/MoteDeck/total?style=flat-square&label=%E4%B8%8B%E8%BD%BD&color=111111&labelColor=55534F" alt="下载量"></a>
+  <a href="https://hzdavy.github.io/MoteDeck/"><img src="https://img.shields.io/badge/%E6%BA%90%E9%A1%B9%E7%9B%AE-hzdavy.github.io%2FMoteDeck-111111?style=flat-square&logo=githubpages&logoColor=FFFFFF" alt="源项目地址"></a>
+  <a href="https://github.com/jackenHjk/JMoteDeck/releases/latest"><img src="https://img.shields.io/github/v/release/jackenHjk/JMoteDeck?style=flat-square&label=release&color=111111&labelColor=55534F" alt="最新版本"></a>
+  <a href="https://github.com/jackenHjk/JMoteDeck/releases"><img src="https://img.shields.io/github/downloads/jackenHjk/JMoteDeck/total?style=flat-square&label=%E4%B8%8B%E8%BD%BD&color=111111&labelColor=55534F" alt="下载量"></a>
   <img src="https://img.shields.io/badge/Windows%2010%2F11-x64-111111?style=flat-square&labelColor=55534F" alt="平台">
-  <a href="LICENSE.md"><img src="https://img.shields.io/github/license/HZDavy/MoteDeck?style=flat-square&label=license&color=111111&labelColor=55534F" alt="许可"></a>
+  <a href="LICENSE.md"><img src="https://img.shields.io/github/license/jackenHjk/JMoteDeck?style=flat-square&label=license&color=111111&labelColor=55534F" alt="许可"></a>
 </p>
 
-欢迎通过 [Issues](https://github.com/HZDavy/MoteDeck/issues) 提交功能建议与 Bug 反馈，也欢迎直接提交 [Pull Request](https://github.com/HZDavy/MoteDeck/pulls)；使用说明见[使用帮助](https://hzdavy.github.io/MoteDeck/help/)。
+欢迎通过 [Issues](https://github.com/jackenHjk/JMoteDeck/issues) 提交功能建议与 Bug 反馈，也欢迎直接提交 [Pull Request](https://github.com/jackenHjk/JMoteDeck/pulls)；原项目使用说明见[源项目帮助](https://hzdavy.github.io/MoteDeck/help/)。
+
+> [!IMPORTANT]
+> **JMoteDeck** 是 `jackenHjk` 从 [HZDavy/MoteDeck](https://github.com/HZDavy/MoteDeck) fork 的个人定制版，以源项目 **v0.4.4** 为合并基线，完整保留上游归属与 GPL-3.0 修改声明。本仓库负责发布定制版安装包与变更记录；软件内“源项目地址”一栏仍指向原作者官网。
+
+### JMoteDeck 相对源项目的定制功能（完整清单）
+
+> 以下只列本地定制、修复与新增；源项目 v0.4.0–v0.4.4 已合入的能力（关闭应用、聚焦输入框、组合动作基础、更新弹窗排版与缓存、符号下载系统代理、双模遥控器 BLE 优先识别、语音探测与电量补启动等）不计入本清单。
+
+#### 蓝牙识别、配对修复与连接自愈
+
+- 设备页把上游“检查更新”卡片改为“蓝牙服务”卡片，只反映 Windows 配对状态，并在异常时提供“修复连接”入口。
+- 自动解绑修复只在“曾配对遥控 2 分钟内 4 次真实连接翻转”或“桥接连续 3 轮报告陈旧/重复 HID 宿主”时触发，远离、关机、单次重连、服务重启失败均不误触发。
+- 配对修复改为“先扫描广播、扫到才解绑重配”；扫不到时如实报 `no_advertisement`，保留旧配对，不计失败、不重启服务、不提示删除重加。
+- 手动修复若未改变配对不再写入 15 分钟长冷却，只触发 60 秒短节流；`broken_since` 跨服务/应用重启持久记录“已配对但身份未确认”，累计 30 秒即可触发自动修复。
+- WinRT 枚举、解绑、广播扫描与配对全部加硬超时，并区分“枚举超时”和“确实没有设备”；配对命令成功即视为修复成功，旧配对已移除的阶段照常重启服务并自动打开蓝牙设置引导。
+- 用 AEP `System.Devices.Aep.ContainerId` 与 PnP `System.Devices.ContainerId` 双摘要确认同一台遥控器；名称只做型号复核，绝不作为身份依据，多台同型号不会串线。
+- 换用蓝牙 5.4 USB 适配器导致其中一个 ContainerId 变化时，仍把遥控器识别为同一台，不再误报 `no_candidate`；全程不保存蓝牙地址、不按名称盲选、不切换到别的物理遥控器。
+- `unverified` 不再被当成修复成功，也不计入连续失败；AEP key 变化会报 `key_changed` 并附新 key 前缀，兜底原因 `capture_failed` 不触发自动解绑。
+- Win10 默认蓝牙适配器返回 `None` 时不再中断接收，改用设备 key 派生的稳定摘要，并把 `radio_ambiguous` 归入“重启无法修复”，根治反复重启服务却始终连不上。
+- 以“右下角电量组件是否显示”判断真实可用性：系统显示已连接但 GATT 电量迟迟不报时，假连接 3 秒内触发自动修复；未连接或超距仍保留 45 秒宽限，避免误删配对。
+- 修复成功、验证超时、配对失败或扫不到广播都进入 5 分钟 `reconnect_followup` 监控；电量一出现即自动收尾，否则按 20 秒冷却最多 3 次自动重启服务。
+- Windows 已断开但桥接快照仍写“已连接”时立即纠正状态并清掉陈旧电量；系统“已配对（未连接）”不再显示“连接中”，按钮改为“重新连接”。
+- 真正连接成功时托盘弹出一次“用户名 已连接 · 电量 N%”气泡，3000ms 后消失，断开重连才重新武装，点击不再误跳“检查更新”。
+- 服务停止期间由设置窗口只读 AEP 轮询接管，发现选中的遥控器 `connected=True` 即自动启动服务；20 秒节流且遥控器离开后重新武装，用户显式“关闭服务”仍被尊重。
+- 回连后旧 HID 租约失效时自动重启服务并进入 5 分钟监控，同一回连只处理一次，无需点“修复连接”。
+- 常驻 BLE 广播监听子进程匹配 `chromecast remote` 广播名或 HID 服务 `0x1812` + Google 公司 ID `0x00E0`，命中后 0.5 秒内写状态；服务停止即拉起，运行中打断 1/2/5/10 秒退避，2.5 秒仍未连上则重建连接，并按 2.5 秒安静期与 5 秒冷却去抖。
+- 广播只监听已选中的型号并经身份摘要复核，不写原始蓝牙地址、不解绑、不配对，不会连到附近同型号别人的遥控器；AEP 回连或“立即重连”会唤醒链路并走经身份校验的 `retry` 控制帧。
+- 程序长时间运行且遥控器长期未连接时，服务按独立“期望运行状态”在冷却期后自动拉起；广播监听子进程和 AEP 被动监视线程退出后由维护循环复活，用户显式停止仍优先。
+- 侧栏新增蓝牙信号强度三格组件，真实 dBm 按 -90→0% / -40→100% 映射并在弱信号时变红；真值缺失时隐藏，而不是用假 80% 兜底。
+- 弱信号下在手势分发前合并按键抖动边沿：同键 350ms 内重复 down/up 只产生一次动作（双击键保留 120ms 间隔），无抬起跟随的重复 down 丢弃，10 秒陈旧状态自动清理，并扩展到方向键等导航动作。
+- 蓝牙候选诊断同时支持 Chromecast 语音遥控器，本机实测由 `no_candidate` 恢复为 `single_match`；适配器自身仍以“暂不支持”只展示不启用。
+- 修复链路写入 `remote pairing repair: stage=... outcome=...` 日志，现场可直接定位失败阶段。
+
+#### 按键与手势
+
+- 在映射卡片上直接点击“单击 / 双击 / 长按”格，编辑面板会落到被点击的手势，不再固定回到单击。
+- 长按栏新增鼠标左键、右键、X1、X2 的长按：按住约 0.55 秒后保持鼠标按下，遥控器松手即释放；这四项不出现在单击/双击栏。
+- 录制鼠标路径的动作名称直接显示在按键卡片上，内部“录制鼠标路径：”前缀不再挤占窄卡片；编辑与保存仍用完整动作文本。
+
+#### 鼠标路径录制与编辑
+
+- 新增“录制鼠标路径”动作：可录制鼠标移动、左右键点击与等待延时，逐项编辑 X/Y 坐标、每段移动时长和等待时间并排序删除；按下映射键后在后台线程按录制顺序回放。
+- 录制从按下“开始录制”时的鼠标位置起，每个采样到的新位置都作为独立移动步骤记录，左键点击按发生顺序落盘，不再压缩成“起点 + 终点”；单条容量提高到 4096 步，覆盖 30 秒采样。
+- 录制时自动过滤 3px 以内手抖与长时间停留，抖动段和静止段只保留一条代表性坐标，真实移动与点击顺序保持完整。
+- 扩展屏/副屏位于主屏左侧或上方时，Windows 虚拟桌面负坐标在录制、编辑输入与回放全链路保留，原正数配置继续兼容。
+- 编辑已录制路径时按住 Shift 点击首尾行可选中区间并一次批量删除，撤销也只重置一次模型；批量更新期间不逐行触发动画，删除后不空白、不错位。
+- 修复同名改步骤后“完成”置灰且保存不生效：步骤变更独立于显示文本置脏，模型对同名鼠标宏强制刷新并重新取最新注册表动作。
+- 录制开始前只显示“开始录制”和结束方式提示，操作名、手动添加、步骤列表和底部确认按钮均隐藏，右上角关闭仍可用。
+- 录制期间始终显示置顶的“正在录制”提示窗与“结束录制”按钮；结束后切到编辑界面，不与空闲态混淆。
+- 步骤列表改为可局部增删的 `ListView`，编辑/移动/删除后保持滚动位置并增加过渡动画；插入动作落在选中行之后，数字输入改为紧凑无箭头样式，移动步明确标注 X/Y。
+- 操作名称必填最多 12 字符并直接显示在按键卡片上，已保存路径可点“编辑路径”重新进入，关闭弹窗后还能再次打开。
+- 放大的只是“编辑已录制路径”窗口；空闲/录制宿主保持紧凑，点“开始录制”后整个宿主窗口隐藏，只留置顶“结束录制”提示窗，结束后恢复宿主供编辑/确认。
+
+#### 组合动作
+
+- 组合动作可填写自定义备注，包含录制鼠标路径时自动以路径名作为备注。
+- 鼠标路径改名会同步更新已保存组合动作，但用户手改过的备注不再被路径名覆盖。
+- 组合动作弹窗与鼠标路径弹窗都能直接复用已保存的动作。
+- 组合动作支持新增“录制鼠标路径”步骤，可在弹窗内录制/编辑命名路径并调整顺序；执行时在该步同步回放完整个路径再进入下一步。
+- “切换到指定应用”也出现在组合动作弹窗的子动作目录里，复用同一个运行中程序选择器并保留应用族身份、显示名与放映中提示，无静默回退。
+
+#### 用户页与多用户配置
+
+- 在“语音”下方新增“用户”页，每只已配对遥控器对应一个可命名的用户槽，按键与语音修改仍按设备 key 分别保存。
+- 按键页与语音页标题旁显示“当前方案：<用户名>”，未命名时显示“当前方案：默认”，随连接的遥控器自动切换。
+- 用户页提供“按当前连接的遥控切换用户”开关且默认开启，只连着一只遥控且不是当前用户时自动切换到该用户的按键与语音方案。
+- 每个用户新增“重新读取”按钮，二次确认后把当前软件里的按键映射与语音设置整份写入该用户的 `remote_settings`，不影响其它用户与当前选中遥控。
+- 备份/导入入口集中到用户页，一份配置同时携带按键映射、语音配置与用户身份；导入他人配置必须二次确认，确认后写入当前用户的默认方案。
+- 用户列表说明文字从卡片内部移到“用户列表”标题与卡片之间，不再被误认为某只遥控的说明。
+
+#### 按应用切换
+
+- 新增“切换到指定应用”动作，从当前运行的程序中按应用族选取目标并保存，不绑定文档名、窗口标题或 PID；Word/WPS 打开不同文件、同一应用多进程时仍切到用户选定的软件。
+- 选择“放映中”提示后，PowerPoint/WPS 演示不论当前放映哪个文件都会定位并激活正在放映的窗口，不误切回编辑窗口；找不到目标时明确失败，不回退到别的程序。
+
+#### 界面、安装包与归属
+
+- 设备页顶部“当前设备”改为显示机型 + 唯一 key 前缀，多只同型号遥控器可直接区分。
+- “修复连接”按钮只在异常且自动路径被冷却/失败次数/无当前设备挡住时才出现，正常连接时不再显示以免误导。
+- WinUHid 虚拟键盘驱动包随安装包附带；上游只发布源码，本地在装有 WDK 的机器上按原样编译并把 DLL、驱动与签名文件放入构建目录。
+- HID 辅助程序生成代际提升至 28 并重算源码摘要，避免升级后继续复用旧辅助程序。
+- 本地正式候选包强制要求 `WinUHid.dll`，只有上游 CI 才可用 `MOTEDECK_ALLOW_MISSING_WINUHID` 在缺少预编译 DLL 时构建。
+- 版本按“上游基线 + 本地递增位”命名，发布附件为 `MoteDeckSetup-<版本号>-unsigned.exe` 与同批 `SHA256SUMS.txt`。
+- 关于页显示本仓库地址作为项目入口，原作者官网保留为“源项目地址”，并保留 GPL-3.0 §5(a) 所需的上游修改声明。
 
 > [!NOTE]
 > Motedeck是**完全开源，永久免费**的项目，理论上可以支持任何用键盘快捷键唤醒的输入法，与任何输入法无任何利益关联。
@@ -22,11 +106,11 @@ MoteDeck 是一个以遥控器语音控制电脑为核心的 Windows 工具，�
 
 按键可以映射成键盘快捷键（可选驱动级注入）、鼠标操作或打开应用，同一按键的单击、双击、长按可以各设一个动作；语音键能触发输入法的语音快捷键，也能用本地 SenseVoice 模型离线识别成文字；连接 OpenMexia 后还能用一句语音开关整屋设备。
 
-提供 Windows 10 / 11 x64 的桌面版本，单窗口三页设置界面（设备 / 按键 / 语音），常驻通知区域并支持开机自启；安装包从 [Releases](https://github.com/HZDavy/MoteDeck/releases) 下载，未签名，首次运行按页面提示处理未就绪项即可。
+提供 Windows 10 / 11 x64 的桌面版本，单窗口四页设置界面（设备 / 按键 / 语音 / 用户），常驻通知区域并支持开机自启；安装包从本仓库 [Releases](https://github.com/jackenHjk/JMoteDeck/releases) 下载，未签名，首次运行按页面提示处理未就绪项即可。
 
 程序全部在本机运行，不上传遥控器地址、按键记录、录音或个人数据。
 
-本项目是基于 GPL-3.0 的 [`nijez/open-voice-bridge`](https://github.com/nijez/open-voice-bridge) Windows 实现的改造版本（Windows 实现的历史仓库为 [`ZSTDJan/windows-remote-mic-app`](https://github.com/ZSTDJan/windows-remote-mic-app)）；上游归属、改动范围与 GPL-3.0 §5(a) 修改声明见 [ATTRIBUTION.md](apps/windows/motedeck/ATTRIBUTION.md)；其余第三方组件与上游项目的说明详见[致谢](#上游致谢)。
+**项目来源**：JMoteDeck 直接源自 [HZDavy/MoteDeck](https://github.com/HZDavy/MoteDeck)，以源项目 **v0.4.4** 标签为合并基线；源项目自身在 GPL-3.0 条件下基于 [`nijez/open-voice-bridge`](https://github.com/nijez/open-voice-bridge) 的 Windows 实现改造（历史仓库 [`ZSTDJan/windows-remote-mic-app`](https://github.com/ZSTDJan/windows-remote-mic-app)）。上游归属、改动范围与 GPL-3.0 §5(a) 修改声明见 [ATTRIBUTION.md](apps/windows/rc003/ATTRIBUTION.md)；其余第三方组件与上游项目的说明详见[致谢](#上游致谢)。
 
 ---
 
@@ -36,7 +120,7 @@ MoteDeck 是一个以遥控器语音控制电脑为核心的 Windows 工具，�
 
 0.1.9 起同时支持**小米蓝牙遥控器 2**（RC001）与 Google TV 款的**谷歌遥控器**（Chromecast）：设备页可以扫描、添加并选择它们，按键页与设备页会切换成对应遥控器的实物图和键位。小米蓝牙遥控器 2 与 2 Pro 的按键一致，语音按住话筒键录音、松手发送。
 
-谷歌 TV 遥控器均为第三方生产，存在多个版本，不能保证所有版本都可以使用；遇到无法识别或按键对不上的版本，欢迎反馈到 [Issues](https://github.com/HZDavy/MoteDeck/issues)。
+谷歌 TV 遥控器均为第三方生产，存在多个版本，不能保证所有版本都可以使用；遇到无法识别或按键对不上的版本，欢迎反馈到 [Issues](https://github.com/jackenHjk/JMoteDeck/issues)。
 
 ---
 
@@ -112,16 +196,18 @@ Vokie 原生支持外接语音设备，MoteDeck 按它的插件协议做了适�
 
 ## 下载与安装
 
-到 [Releases](https://github.com/HZDavy/MoteDeck/releases) 下载最新的 `MoteDeckSetup-<版本号>-unsigned.exe`，也可以先在 [官网](https://hzdavy.github.io/MoteDeck/) 查看当前版本与更新说明。
+到本仓库 [Releases](https://github.com/jackenHjk/JMoteDeck/releases) 下载最新的 `MoteDeckSetup-<版本号>-unsigned.exe`；如需了解源项目说明，可访问 [源项目地址](https://hzdavy.github.io/MoteDeck/)。
 
-当前正式版为 **0.3.2**。直接下载 [MoteDeckSetup-0.3.2-unsigned.exe](https://github.com/HZDavy/MoteDeck/releases/download/v0.3.2/MoteDeckSetup-0.3.2-unsigned.exe)，或到[本版发布页](https://github.com/HZDavy/MoteDeck/releases/tag/v0.3.2)查看版本说明与后续更新。发布页同时提供 `SHA256SUMS.txt`，下载后可用 `Get-FileHash -Algorithm SHA256` 核对文件。
+当前正式版为 **0.4.42**（JMoteDeck，基于源项目 v0.4.4 基线）。直接下载 [MoteDeckSetup-0.4.42-unsigned.exe](https://github.com/jackenHjk/JMoteDeck/releases/download/v0.4.42/MoteDeckSetup-0.4.42-unsigned.exe)，或到[本版发布页](https://github.com/jackenHjk/JMoteDeck/releases/tag/v0.4.42)查看版本说明与后续更新。发布页同时提供 `SHA256SUMS.txt`，下载后可用 `Get-FileHash -Algorithm SHA256` 核对文件。
+
+源项目正式版为 **0.4.4**，可从 [HZDavy/MoteDeck Releases](https://github.com/HZDavy/MoteDeck/releases) 获取；JMoteDeck 的定制改动与发布记录以本仓库为准。
 
 需要 Vokie 插件时，下载[最新版 MoteDeck2Vokie-0.2.1.zip](https://github.com/HZDavy/MoteDeck/releases/latest/download/MoteDeck2Vokie-0.2.1.zip)，也可以直接在软件「语音」页的「外部应用程序支持」里点「下载插件」。
 
 - 系统要求：64 位 Windows 10 1809 或更高版本。
 - 双击安装包按提示安装，默认装到 `%LOCALAPPDATA%\MoteDeck`，并创建开始菜单与桌面快捷方式；之后从 Windows 设置 → 应用 → MoteDeck 卸载。
 - 程序未签名，Windows 首次运行可能弹出 SmartScreen 提示，选择“更多信息 → 仍要运行”。请只从本仓库或官网下载。
-- 完整的使用说明见 [使用说明](apps/windows/motedeck/README.md)。
+- 完整的使用说明见 [使用说明](apps/windows/rc003/README.md)。
 
 ---
 
@@ -154,14 +240,14 @@ Vokie 原生支持外接语音设备，MoteDeck 按它的插件协议做了适�
 需要 Python 3.12（Windows x64）。
 
 ```powershell
-Set-Location apps/windows/motedeck
+Set-Location apps/windows/rc003
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 .\.venv\Scripts\python.exe -m motedeck --settings
 ```
 
-构建、测试和发布流程见 [开发文档](apps/windows/motedeck/DEVELOPMENT.md)。
+构建、测试和发布流程见 [开发文档](apps/windows/rc003/DEVELOPMENT.md)。
 
 ---
 
@@ -220,6 +306,12 @@ MoteDeck 由 Mote（远程、轻巧）和 Deck（控制面板）组成。
       <td align="center" valign="top" width="12.5%"><a href="https://github.com/amea13"><img src="https://avatars.githubusercontent.com/u/64626069?v=4&size=80" width="80px" height="80px" alt="Amea White"/><br /><sub><b>Amea White</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3Aamea13" title="Bug reports">🐛</a></td>
       <td align="center" valign="top" width="12.5%"><a href="https://github.com/a199772"><img src="https://avatars.githubusercontent.com/u/56496416?v=4&size=80" width="80px" height="80px" alt="a199772"/><br /><sub><b>a199772</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3Aa199772" title="Bug reports">🐛</a></td>
       <td align="center" valign="top" width="12.5%"><a href="https://github.com/startsnewlife"><img src="https://avatars.githubusercontent.com/u/61904869?v=4&size=80" width="80px" height="80px" alt="Maya"/><br /><sub><b>Maya</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3Astartsnewlife" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="12.5%"><a href="https://github.com/alonespores"><img src="https://avatars.githubusercontent.com/u/38136877?v=4&size=80" width="80px" height="80px" alt="alonespores"/><br /><sub><b>alonespores</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3Aalonespores" title="Bug reports">🐛</a> <a href="#ideas-alonespores" title="Ideas, Planning, & Feedback">🤔</a> <a href="#userTesting-alonespores" title="User Testing">📓</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="12.5%"><a href="https://github.com/p2o521"><img src="https://avatars.githubusercontent.com/u/25809955?v=4&size=80" width="80px" height="80px" alt="p2o521"/><br /><sub><b>p2o521</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3Ap2o521" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="12.5%"><a href="https://github.com/rinceyuan"><img src="https://avatars.githubusercontent.com/u/6132902?v=4&size=80" width="80px" height="80px" alt="Rince Yuan"/><br /><sub><b>Rince Yuan</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3Arinceyuan" title="Bug reports">🐛</a> <a href="https://github.com/HZDavy/MoteDeck/commits?author=rinceyuan" title="Code">💻</a></td>
+      <td align="center" valign="top" width="12.5%"><a href="https://github.com/ZiChu365"><img src="https://avatars.githubusercontent.com/u/319907147?v=4&size=80" width="80px" height="80px" alt="ZiChu365"/><br /><sub><b>ZiChu365</b></sub></a><br /><a href="https://github.com/HZDavy/MoteDeck/issues?q=author%3AZiChu365" title="Bug reports">🐛</a></td>
     </tr>
   </tbody>
   <tfoot>
@@ -251,7 +343,7 @@ MoteDeck 由 Mote（远程、轻巧）和 Deck（控制面板）组成。
 <details>
 <summary>开发与技术资料</summary>
 
-- Windows 客户端的运行、构建与技术说明：[开发文档](apps/windows/motedeck/DEVELOPMENT.md)
+- Windows 客户端的运行、构建与技术说明：[开发文档](apps/windows/rc003/DEVELOPMENT.md)
 - 元素导航的独立项目 OrthoFocus：[项目说明](apps/windows/orthofocus/README.md)
 
 </details>
@@ -260,7 +352,7 @@ MoteDeck 由 Mote（远程、轻巧）和 Deck（控制面板）组成。
 
 ## 上游致谢
 
-Windows 客户端（MoteDeck）在 GPL-3.0 条件下基于 [`nijez/open-voice-bridge`](https://github.com/nijez/open-voice-bridge) 改造，Windows 实现的历史仓库为 [`ZSTDJan/windows-remote-mic-app`](https://github.com/ZSTDJan/windows-remote-mic-app)。感谢原作者的贡献，完整归属说明见 [ATTRIBUTION.md](apps/windows/motedeck/ATTRIBUTION.md)。
+Windows 客户端（MoteDeck）在 GPL-3.0 条件下基于 [`nijez/open-voice-bridge`](https://github.com/nijez/open-voice-bridge) 改造，Windows 实现的历史仓库为 [`ZSTDJan/windows-remote-mic-app`](https://github.com/ZSTDJan/windows-remote-mic-app)。感谢原作者的贡献，完整归属说明见 [ATTRIBUTION.md](apps/windows/rc003/ATTRIBUTION.md)。
 
 小米蓝牙遥控器 2（RC001）的实现，以及小米蓝牙遥控器 2 / 2 Pro 的型号判断（先按蓝牙名匹配，再读 GATT `0x2A24`），参考了 [`GetSayAll/remote-mic-app-windows`](https://github.com/GetSayAll/remote-mic-app-windows)（SayAll Windows 版），由 [Echo](https://github.com/HD838A) 提交（PR #7）。感谢他的公开实现。
 
@@ -285,4 +377,4 @@ Windows 客户端（MoteDeck）在 GPL-3.0 条件下基于 [`nijez/open-voice-br
   </tr>
 </table>
 
-> 本工作区是基于上游 v0.3.3 合并本地定制的构建 **0.3.31**：保留设备页「蓝牙服务」卡片、手动/自动配对修复与 Chromecast 身份确认修复；安装包为 `MoteDeckSetup-0.3.31-unsigned.exe`。详见 [CHANGELOG](apps/windows/rc003/CHANGELOG.md)。
+> JMoteDeck **0.4.42** 是基于源项目 `HZDavy/MoteDeck` v0.4.4 合并本地定制的构建。保留设备页「蓝牙服务」卡片、手动/自动配对修复与 Chromecast 身份确认修复；「已连接但无电量」3 秒内自动修复，修复后全自动监控重连并重启服务；服务停止期间遥控器回连自动拉起服务，无需手动点「启动服务」；按物理按键合并抖动边沿，弱信号下一次按键只翻一页；系统「已配对（未连接）」不再误显示连接中；侧栏新增蓝牙信号强度组件。新增「用户」页管理多只遥控各自独立的按键与语音方案，按键/语音页标题显示当前用户；按键与语音备份/导入统一到用户页，一份配置携带用户身份，跨用户导入必须二次确认。「录制鼠标路径」支持完整轨迹、微抖动过滤、多屏负坐标、Shift 选首尾批量删除与撤销，录制窗口紧凑、编辑窗口放大；组合动作支持备注、复用已保存动作与鼠标路径改名同步；点击映射卡片的单击/双击/长按格可直接落到该触发器。安装包内置 WinUHid 虚拟键盘驱动包，并已整合上游 0.4.0–0.4.4 的关闭应用、聚焦输入框、组合动作、更新弹窗排版与缓存、谷歌遥控器符号下载系统代理适配、语音/电量开机恢复与双模遥控器 BLE 优先识别。发布附件为 `MoteDeckSetup-0.4.42-unsigned.exe`。详见 [CHANGELOG](apps/windows/rc003/CHANGELOG.md)。

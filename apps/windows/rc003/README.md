@@ -1,15 +1,21 @@
-# MoteDeck Windows 使用说明
+# JMoteDeck Windows 使用说明
 
-MoteDeck把小米蓝牙遥控器 2 Pro（RC003）、小米蓝牙遥控器 2（RC001）与谷歌遥控器（Chromecast）变成
+JMoteDeck 把小米蓝牙遥控器 2 Pro（RC003）、小米蓝牙遥控器 2（RC001）与谷歌遥控器（Chromecast）变成
 Windows 的远程按键和语音输入设备。
 
-**[下载页面与最新版说明](https://github.com/HZDavy/MoteDeck)**
+本项目是 `jackenHjk` 从 [HZDavy/MoteDeck](https://github.com/HZDavy/MoteDeck) fork 的个人定制版，以源项目 **v0.4.4** 为合并基线；源项目自身基于 GPL-3.0 的 `nijez/open-voice-bridge` Windows 实现（历史仓库 `ZSTDJan/windows-remote-mic-app`）。源项目官网与更新说明仍见 [hzdavy.github.io/MoteDeck](https://hzdavy.github.io/MoteDeck/)。
 
-正式版与测试版均通过 GitHub Releases 提供未签名 Windows 安装包；附件名、校验清单
+JMoteDeck 的新增能力包括：用户页统一管理多只遥控器的按键与语音方案并集中备份/导入（跨用户导入需二次确认）；组合动作支持备注、复用已保存动作、鼠标路径改名同步；录制鼠标路径保留完整轨迹、过滤微小抖动、支持多屏负坐标与 Shift 批量删除；点击映射卡片的单击/双击/长按格可直接定位到该触发器；蓝牙 5.4 适配器识别、配对修复、秒级回连、服务离线自愈与弱信号按键去抖等定制也完整保留。**相对源项目的完整差异清单**见仓库根目录 [README 的“JMoteDeck 相对源项目的定制功能（完整清单）”](../README.md#jmoteck-相对源项目的定制功能完整清单)。
+
+**[下载页面与最新版说明](https://github.com/jackenHjk/JMoteDeck)**
+
+源项目发布页另见 [HZDavy/MoteDeck Releases](https://github.com/HZDavy/MoteDeck/releases)。
+
+正式版与测试版均通过本仓库 GitHub Releases 提供未签名 Windows 安装包；附件名、校验清单
 和版本说明以各自发布页为准。
 
 正式版、测试版、支持设备和界面预览都以下载页面为准。历史版本可在
-[Releases](https://github.com/HZDavy/MoteDeck/releases) 中查找。
+[Releases](https://github.com/jackenHjk/JMoteDeck/releases) 中查找。
 
 ## 下载与安装
 
