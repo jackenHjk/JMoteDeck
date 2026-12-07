@@ -3132,17 +3132,17 @@ class RootDocumentConsistencyTests(unittest.TestCase):
 
     def test_root_readme_does_not_lump_windows_in_with_planned_research(self):
         self.assertIn("小米蓝牙遥控器 2 Pro", self.root_readme_text)
-        self.assertIn("[开发文档](apps/windows/motedeck/DEVELOPMENT.md)", self.root_readme_text)
+        self.assertIn("[开发文档](apps/windows/rc003/DEVELOPMENT.md)", self.root_readme_text)
 
     def test_root_readme_places_the_admin_workaround_in_usage_limits(self):
         self.assertIn("按页面提示处理未就绪的项目", self.root_readme_text)
-        self.assertIn("[使用说明](apps/windows/motedeck/README.md)", self.root_readme_text)
+        self.assertIn("[使用说明](apps/windows/rc003/README.md)", self.root_readme_text)
         windows_readme = _README_PATH.read_text(encoding="utf-8")
         self.assertIn("管理员按键组件", windows_readme)
         self.assertIn("UAC", windows_readme)
 
     def test_root_readme_documents_required_configuration(self):
-        for phrase in ("CABLE Input", "CABLE Output", "语音按键", "[使用说明](apps/windows/motedeck/README.md)"):
+        for phrase in ("CABLE Input", "CABLE Output", "语音按键", "[使用说明](apps/windows/rc003/README.md)"):
             self.assertIn(phrase, self.root_readme_text)
 
     def test_third_party_notices_does_not_falsely_deny_all_vbcable_reference(self):
@@ -3322,7 +3322,7 @@ class ApplicationUpdateDocumentationContractTests(unittest.TestCase):
     def test_manual_update_never_auto_replaces_the_running_copy(self):
         guide = _README_PATH.read_text(encoding="utf-8")
         landing = _ROOT_README_PATH.read_text(encoding="utf-8")
-        self.assertIn("[使用说明](apps/windows/motedeck/README.md)", landing)
+        self.assertIn("[使用说明](apps/windows/rc003/README.md)", landing)
         self.assertIn("检查更新", guide)
         self.assertIn("不会自动运行下载文件或覆盖当前安装", guide)
         self.assertIn("再运行新下载的安装包", guide)
