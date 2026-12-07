@@ -12613,9 +12613,14 @@ def _click_object(name):
 
 
 def _open_panel(card_name):
-    card = _find_child_by_object_name(window, card_name)
-    assert card is not None, card_name
-    _click_item(card, card_name)
+    button_id = card_name.removeprefix("editMapping_")
+    # 卡片中心在语音键上会落到「语音模式下暂停」显示区，键帽格只是文字
+    # 标签不接收按钮点击；单击手势格才是稳定的入口，也正好落在本探针
+    # 后续断言的 single_click 手势上。
+    single_cell = _find_child_by_object_name(
+        window, "mappingSingleCell_" + button_id)
+    assert single_cell is not None, card_name
+    _click_item(single_cell, "mappingSingleCell_" + button_id)
     # 右侧抽屉有滑入动画，等它停稳再点里面的东西。
     time.sleep(0.45)
     _settle()
