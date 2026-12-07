@@ -1271,9 +1271,18 @@ class CompositeActionDisplayTests(unittest.TestCase):
         text = _action_to_display(action)
         self.assertEqual(text, "组合动作：签到流程")
         self.assertEqual(action.to_dict()["composite_name"], "签到流程")
+        self.assertEqual(settings_ui.composite_card_display_text(text), "签到流程")
         restored = _display_to_action(text)
         self.assertEqual(restored.composite_name, "签到流程")
         self.assertEqual(restored.steps, action.steps)
+
+    def test_composite_card_display_falls_back_for_unnamed_action(self):
+        text = settings_ui.composite_action_text(
+            (key_mapping.ButtonAction(key_mapping.ActionKind.RETURN),)
+        )
+        self.assertEqual(settings_ui.composite_name_for_text(text), "")
+        self.assertNotIn("组合动作：", settings_ui.composite_card_display_text(text))
+        self.assertEqual(settings_ui.composite_card_display_text("组合动作："), "组合动作")
 
     def test_mouse_macro_rename_syncs_registered_composites(self):
         macro = mouse_macro.action_for_steps(

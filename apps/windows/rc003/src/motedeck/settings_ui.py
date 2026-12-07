@@ -646,6 +646,17 @@ def composite_name_for_text(text: object) -> str:
     return _COMPOSITE_NAMES_BY_TEXT.get(str(text or "").strip(), "")
 
 
+def composite_card_display_text(text: object) -> str:
+    """按键卡片显示名：组合动作只露出用户备注，避免被内部前缀挤掉。"""
+    clean = str(text or "").strip()
+    name = composite_name_for_text(clean)
+    if name:
+        return name
+    if clean.startswith(COMPOSITE_DISPLAY_PREFIX):
+        return clean[len(COMPOSITE_DISPLAY_PREFIX):].strip() or "组合动作"
+    return clean
+
+
 def composite_registry_items() -> Tuple[Tuple[str, Tuple[key_mapping.ButtonAction, ...]], ...]:
     """当前进程里已登记的组合动作（显示文本 → 子动作），供界面列出复用。"""
     return tuple(_COMPOSITE_STEPS_BY_TEXT.items())

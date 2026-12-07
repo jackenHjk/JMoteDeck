@@ -145,6 +145,7 @@ Item {
                         font.pixelSize: tokens.fontSizePageTitle
                         font.weight: Font.DemiBold
                         color: tokens.textPrimary
+                        Layout.alignment: Qt.AlignBaseline
                     }
                     Label {
                         objectName: "usersPageSubtitle"
@@ -152,6 +153,8 @@ Item {
                         font.family: tokens.fontFamily
                         font.pixelSize: tokens.fontSizeBody
                         color: tokens.textTertiary
+                        Layout.alignment: Qt.AlignBaseline
+                        Layout.fillWidth: true
                     }
                 }
             }

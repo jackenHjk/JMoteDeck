@@ -48,7 +48,7 @@ class AppProfileStoreTests(unittest.TestCase):
                               ("id", "name", "scope", "process", "hotkey", "mapping")},
                              {key: old[key] for key in
                               ("id", "name", "scope", "process", "hotkey", "mapping")})
-            # The legacy file predates the voice mode, so it converts to 模式1.
+            # The legacy file predates the voice mode, so it converts to 遥控器话筒.
             self.assertEqual((entry["voice_input_source"], entry["voice_local_input_device"]),
                              ("remote", ""))
         document = json.loads(self.store.path.read_text(encoding="utf-8"))
@@ -526,7 +526,7 @@ class AppProfileStoreTests(unittest.TestCase):
         self.assertEqual(document["global"]["voice_keys"], [])
         self.assertEqual(document["global"]["mapping"]["bindings"]["ok"],
                          self.mapping["bindings"]["ok"])
-        # 模式1 drops the device it was handed; the live row stays consistent.
+        # 遥控器话筒 drops the device it was handed; the live row stays consistent.
         self.assertEqual(document["global"]["voice_input_source"], "remote")
         self.assertEqual(document["global"]["voice_local_input_device"], "")
         self.assertNotIn("physical_bindings", document["global"]["mapping"])
@@ -578,7 +578,7 @@ class AppProfileStoreTests(unittest.TestCase):
         self.assertEqual(app_profiles.validate_voice(" LOCAL ", " USB 麦克风 "),
                          ("local", "USB 麦克风"))
         self.assertEqual(app_profiles.validate_voice("remote", "会被丢弃"), ("remote", ""))
-        self.assertEqual(app_profiles.voice_mode_label("local"), "模式2")
+        self.assertEqual(app_profiles.voice_mode_label("local"), "电脑麦克风")
 
     def test_mode_tag_and_display_label_carry_the_mode_and_device(self):
         remote = {"name": "办公", "voice_input_source": "remote",
@@ -587,11 +587,11 @@ class AppProfileStoreTests(unittest.TestCase):
                  "voice_local_input_device": "USB 麦克风"}
         undecided = {"name": "待选", "voice_input_source": "local",
                      "voice_local_input_device": ""}
-        self.assertEqual(app_profiles.mode_tag(remote), "模式1")
-        self.assertEqual(app_profiles.mode_tag(local), "模式2 · USB 麦克风")
-        self.assertEqual(app_profiles.mode_tag(undecided), "模式2")
-        self.assertEqual(app_profiles.display_label(remote), "办公（模式1）")
-        self.assertEqual(app_profiles.display_label(local), "会议（模式2 · USB 麦克风）")
+        self.assertEqual(app_profiles.mode_tag(remote), "遥控器话筒")
+        self.assertEqual(app_profiles.mode_tag(local), "电脑麦克风 · USB 麦克风")
+        self.assertEqual(app_profiles.mode_tag(undecided), "电脑麦克风")
+        self.assertEqual(app_profiles.display_label(remote), "办公（遥控器话筒）")
+        self.assertEqual(app_profiles.display_label(local), "会议（电脑麦克风 · USB 麦克风）")
 
     def test_voice_conflicts_flag_mode_1_keys_that_could_never_fire(self):
         on_ok = self.sparse(button="ok", action={"kind": "voice_hold", "keys": []})
@@ -616,7 +616,7 @@ class AppProfileStoreTests(unittest.TestCase):
                  "device": "", "enabled": True, "plugin": ""},
                 {"id": 2, "name": "Vokie", "hotkey": "", "source": "remote",
                  "device": "", "enabled": True, "plugin": "vokie"}]
-        # The plugin records its own audio, so 模式1 neither restricts the button
+        # The plugin records its own audio, so 遥控器话筒 neither restricts the button
         # nor limits it to 语音1.
         second_slot = self.sparse(button="mic", action={"kind": "voice_hold_2", "keys": []})
         self.assertEqual(app_profiles.plugin_slot_ids(keys), {2})
@@ -633,8 +633,8 @@ class AppProfileStoreTests(unittest.TestCase):
             voice_input_source="local", voice_local_input_device="USB 麦克风")
         rows = self.store.view(self.bindings, self.profile)
         row = next(item for item in rows if item["id"] == identity)
-        self.assertEqual(row["mode_tag"], "模式2 · USB 麦克风")
-        self.assertEqual(row["label"], "会议（模式2 · USB 麦克风）")
+        self.assertEqual(row["mode_tag"], "电脑麦克风 · USB 麦克风")
+        self.assertEqual(row["label"], "会议（电脑麦克风 · USB 麦克风）")
         self.assertEqual(row["voice_conflicts"], [])
         self.assertEqual(row["voice_conflict_text"], "")
 
@@ -643,12 +643,12 @@ class AppProfileStoreTests(unittest.TestCase):
                                voice_input_source="local",
                                voice_local_input_device="板载麦克风")
         row = next(item for item in rows if item["id"] == identity)
-        self.assertEqual(row["mode_tag"], "模式1")
+        self.assertEqual(row["mode_tag"], "遥控器话筒")
         self.assertEqual(row["voice_conflicts"], ["确定键"])
         self.assertIn("确定键", row["voice_conflict_text"])
         # The live global row reads the voice mode passed by the caller.
         self.assertEqual((rows[0]["mode_tag"], rows[0]["voice_input_source"]),
-                         ("模式2 · 板载麦克风", "local"))
+                         ("电脑麦克风 · 板载麦克风", "local"))
 
     def test_single_export_keeps_the_voice_mode_and_v1_files_still_import(self):
         identity = self.create("会议", voice_input_source="local",

@@ -92,8 +92,8 @@ EXPORT_FIELDS = _EXPORT_V2_FIELDS | {VOICE_KEYS_FIELD}
 _V4_ENTRY_FIELDS = set(ENTRY_FIELDS) - set(VOICE_FIELDS) - {VOICE_KEYS_FIELD}
 _V5_ENTRY_FIELDS = set(ENTRY_FIELDS) - {VOICE_KEYS_FIELD}
 VOICE_MODE_LABELS = {
-    config.VOICE_INPUT_SOURCE_REMOTE: "模式1",
-    config.VOICE_INPUT_SOURCE_LOCAL: "模式2",
+    config.VOICE_INPUT_SOURCE_REMOTE: "遥控器话筒",
+    config.VOICE_INPUT_SOURCE_LOCAL: "电脑麦克风",
 }
 VOICE_DEVICE_MAX_LENGTH = 128
 
@@ -266,8 +266,10 @@ def voice_conflict_message(buttons: list[str]) -> str:
     """Return the warning text for a 模式1 profile with unusable voice keys."""
     if not buttons:
         return ""
-    return ("模式1 只能用遥控器的话筒键触发语音1；请先把这些按键上的语音操作改掉："
-            + "、".join(buttons))
+    return ("这套配置的声音来自遥控器话筒：只有话筒键（麦克风键）能启动语音，"
+            "而且只对应语音1。下面这些按键也被设成了语音键，应用后不会生效："
+            + "、".join(buttons)
+            + "。请先把它们改成其他动作，或改用电脑麦克风配置。")
 
 
 def resolve_voice(entry: dict) -> dict:

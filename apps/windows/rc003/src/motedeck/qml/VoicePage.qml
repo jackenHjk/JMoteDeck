@@ -212,7 +212,7 @@ Item {
                 kind: noteKind
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
-                text: qsTr("名字后面会自动加上模式标签：模式1，或模式2 + 麦克风名字。")
+                text: qsTr("名字后面会自动标注声音来源：遥控器话筒，或电脑麦克风 + 麦克风名字。")
             }
             CompactTextField {
                 id: voiceProfileNameField
@@ -292,7 +292,7 @@ Item {
         tokens: root.tokens
         preferredWidth: 680
         title: qsTr("配置档案")
-        titleNote: qsTr("切换配置会同时切换按键映射、全部语音键（含顺序与开关）和语音模式")
+        titleNote: qsTr("保存当前按键与语音设置，之后可一键切回；标签显示声音来自遥控器话筒还是电脑麦克风")
         closeButtonObjectName: "voiceProfileManagerCloseButton"
         dismissalEnabled: !root.configurationWriteBusy
         // 每次打开都按磁盘上的最新状态重建列表，避免拿到启动时的空缓存。

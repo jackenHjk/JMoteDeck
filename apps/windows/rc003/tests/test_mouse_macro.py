@@ -527,6 +527,8 @@ class MouseMacroUiContractTests(unittest.TestCase):
         text = qml.read_text(encoding="utf-8")
         self.assertIn("SettingsController.isMouseMacroText(text)", text)
         self.assertIn("SettingsController.mouseMacroCardText(text)", text)
+        self.assertIn("SettingsController.isCompositeText(text)", text)
+        self.assertIn("SettingsController.compositeCardText(text)", text)
         self.assertIn("property var openEditorForGesture", text)
 
     def test_composite_dialog_supports_mouse_macro(self):

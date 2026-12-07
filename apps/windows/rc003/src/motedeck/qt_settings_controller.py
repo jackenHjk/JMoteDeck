@@ -5086,6 +5086,11 @@ class SettingsController(QObject):
     def compositeNameForText(self, text: str) -> str:
         return settings_ui.composite_name_for_text(text)
 
+    @Slot(str, result=str)
+    def compositeCardText(self, text: str) -> str:
+        """主按键卡片只显示组合动作备注，不让固定前缀挤掉文字。"""
+        return settings_ui.composite_card_display_text(text)
+
     @Slot(result=list)
     def savedCompositeActions(self) -> List[dict]:
         """列出当前配置里已登记的组合动作，供弹窗直接复用。"""

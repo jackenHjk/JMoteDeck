@@ -6550,8 +6550,8 @@ class SettingsControllerTests(unittest.TestCase):
         row = next(item for item in controller.voiceProfiles
                    if item["id"] == saved["id"])
         self.assertEqual(row["name"], "会议")
-        self.assertEqual(row["mode_tag"], "模式2 · USB 麦克风")
-        self.assertEqual(row["label"], "会议（模式2 · USB 麦克风）")
+        self.assertEqual(row["mode_tag"], "电脑麦克风 · USB 麦克风")
+        self.assertEqual(row["label"], "会议（电脑麦克风 · USB 麦克风）")
         self.assertEqual(row["voice_input_source"],
                          config.VOICE_INPUT_SOURCE_LOCAL)
         self.assertEqual(row["voice_local_input_device"], "USB 麦克风")
@@ -6567,7 +6567,7 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertTrue(remote["ok"], remote)
         remote_row = next(item for item in controller.voiceProfiles
                           if item["id"] == remote["id"])
-        self.assertEqual(remote_row["label"], "遥控器（模式1）")
+        self.assertEqual(remote_row["label"], "遥控器（遥控器话筒）")
         self.assertEqual(remote_row["voice_local_input_device"], "")
 
     def test_mode_1_profile_flags_and_refuses_voice_keys_it_cannot_fire(self):
@@ -6587,11 +6587,11 @@ class SettingsControllerTests(unittest.TestCase):
         row = next(item for item in controller.voiceProfiles
                    if item["id"] == identity)
         self.assertEqual(len(row["voice_conflicts"]), 1)
-        self.assertIn("模式1 只能用遥控器的话筒键", row["voice_conflict_text"])
+        self.assertIn("声音来自遥控器话筒", row["voice_conflict_text"])
 
         result = controller.mappingPresetAction("apply", identity, "")
         self.assertFalse(result["ok"])
-        self.assertIn("请先把这些按键上的语音操作改掉", result["message"])
+        self.assertIn("请先把它们改成其他动作", result["message"])
         self.assertIn(row["voice_conflicts"][0], result["message"])
         # A rejected apply must leave the live layout untouched.
         self.assertEqual(controller._bindings["bindings"]["ok"], before_ok)

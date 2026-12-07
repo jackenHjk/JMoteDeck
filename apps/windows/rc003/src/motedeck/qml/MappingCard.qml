@@ -38,7 +38,10 @@ AbstractButton {
     Accessible.name: buttonName + qsTr("按键映射")
 
     function displayBinding(text) {
-        // 录制的鼠标路径在配置里带内部前缀；卡片空间很窄，只显示用户名称。
+        // 卡片空间很窄：鼠标路径与组合动作都只显示用户保存的名称。
+        if (typeof SettingsController !== "undefined"
+                && SettingsController.isCompositeText(text))
+            return SettingsController.compositeCardText(text)
         if (typeof SettingsController !== "undefined"
                 && SettingsController.isMouseMacroText(text))
             return SettingsController.mouseMacroCardText(text)
