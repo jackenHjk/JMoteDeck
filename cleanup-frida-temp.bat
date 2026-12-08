@@ -1,10 +1,16 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
-title Clean MoteDeck Frida temp directories
+title Clean MoteDeck temp artifacts
 
-rem Removes ONLY directories named frida-<32 hex chars> under %TEMP% and
-rem %LOCALAPPDATA%\Temp. Those are extracted Frida helper/agent blobs left by
-rem MoteDeck's Chromecast HID worker. Nothing else is touched.
+rem Removes MoteDeck-owned temp artifacts from %TEMP% and %LOCALAPPDATA%\Temp:
+rem   frida-<32 hex chars>       Frida helper/agent blobs
+rem   motedeck-* / motedeck_*    BLE diagnostics, VB-CABLE extraction, app caches
+rem   rc003-app-icons            old app icon cache
+rem   comtypes_cache\MoteDeck-*  generated COM typelib cache
+rem   remote-mic-* / motedeck-tests-*.log    test leftovers
+rem   repair-result-*            only when result.json has MoteDeck's schema/stage
+rem   tmp*                       only when it contains MoteDeck/ or devices.json
+rem Other programs' files (including Office TCD*.tmp) are NOT touched.
 rem Usage: cleanup-frida-temp.bat        (asks before stopping MoteDeck)
 rem        cleanup-frida-temp.bat /Y     (no prompt)
 
@@ -43,11 +49,25 @@ exit /b 0
 :scan
 set "root=%~1"
 if not exist "%root%" exit /b 0
-for /d %%D in ("%root%\frida-*") do call :one "%%~fD"
+
+for /d %%D in ("%root%\frida-*") do call :frida "%%~fD"
+for /d %%D in ("%root%\motedeck-*") do call :del "%%~fD"
+for /d %%D in ("%root%\motedeck_*") do call :del "%%~fD"
+if exist "%root%\rc003-app-icons" call :del "%root%\rc003-app-icons"
+if exist "%root%\comtypes_cache\MoteDeck-312" call :del "%root%\comtypes_cache\MoteDeck-312"
+if exist "%root%\comtypes_cache\MoteDeckHidHelper-312" call :del "%root%\comtypes_cache\MoteDeckHidHelper-312"
+for /d %%D in ("%root%\remote-mic-native-tests-*") do call :del "%%~fD"
+for /d %%D in ("%root%\remote-mic-repair-*") do call :del "%%~fD"
+for /d %%D in ("%root%\remote-mic-devices-*") do call :del "%%~fD"
+for %%F in ("%root%\.remote-mic-logs-*.tmp") do call :delf "%%~fF"
+for %%F in ("%root%\motedeck-tests-*.log") do call :delf "%%~fF"
+for /d %%D in ("%root%\repair-result-*") do call :repair "%%~fD"
+for /d %%D in ("%root%\tmp*") do call :tmpcheck "%%~fD"
 exit /b 0
 
-:one
+:frida
 set "dir=%~1"
+if not exist "%dir%" exit /b 0
 set "name=%~nx1"
 set "ok=1"
 if /I not "!name:~0,6!"=="frida-" set "ok=0"
@@ -55,9 +75,38 @@ if not "!name:~38!"=="" set "ok=0"
 set "hex=!name:~6!"
 for /f "delims=0123456789abcdefABCDEF" %%c in ("!hex!") do set "ok=0"
 if "!ok!"=="0" exit /b 0
+goto :del
+
+:repair
+if not exist "%~1\result.json" exit /b 0
+findstr /I /C:"schema" "%~1\result.json" >nul
+if errorlevel 1 exit /b 0
+findstr /I /C:"stage" "%~1\result.json" >nul
+if errorlevel 1 exit /b 0
+goto :del
+
+:tmpcheck
+if not exist "%~1" exit /b 0
+if exist "%~1\MoteDeck" goto :del
+if exist "%~1\devices.json" goto :del
+exit /b 0
+
+:del
+if not exist "%~1" exit /b 0
 set /a scanned+=1
-rmdir /s /q "!dir!" >nul 2>&1
-if exist "!dir!" (
+rmdir /s /q "%~1" >nul 2>&1
+if exist "%~1" (
+    set /a kept+=1
+) else (
+    set /a deleted+=1
+)
+exit /b 0
+
+:delf
+if not exist "%~1" exit /b 0
+set /a scanned+=1
+del /f /q "%~1" >nul 2>&1
+if exist "%~1" (
     set /a kept+=1
 ) else (
     set /a deleted+=1
