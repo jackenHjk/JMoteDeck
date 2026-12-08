@@ -1,7 +1,7 @@
 # Changelog — MoteDeck RC003 (Windows)
 
 候选阶段使用持续递增的 `candidate.N` 测试序号。内部构建版本号唯一来源是
-`src/motedeck/VERSION`（当前 `0.4.43`），程序、冻结构建和
+`src/motedeck/VERSION`（当前 `0.4.44`），程序、冻结构建和
 包装都读取该文件。新发布 tag 为 `v<VERSION>`，历史 tag 与包名保持原样。
 
 正式版把最终采用的候选序号放在最后一位：采用 `candidate.30` 时发布为 `v1.0.30`，
@@ -9,6 +9,15 @@
 正式发布附件为未签名安装包 `MoteDeckSetup-<版本号>-unsigned.exe`、`SHA256SUMS.txt`
 和带版本号的插件包 `MoteDeck2Vokie-<插件版本号>.zip`（应用内下载按钮会从发布列表
 解析最新的带版本号资产，解析失败回退固定文件名链接）。
+
+
+## [0.4.44] — 2026-12-08（Frida 临时文件治理）
+
+- 修复 Chromecast HID 通道每次 `frida.attach()` 都在系统临时目录留下约 52 MB 的 `frida-<hash>` 目录、且 `detach()` 与进程退出都不回收的问题。Frida 解压资源改到 `%LOCALAPPDATA%\MoteDeck\cache\frida-temp`，会话结束立即回收本次生成的目录，进程启动时清理超过 5 分钟的残留。
+- 新增根目录 `cleanup-frida-temp.bat`：可复制到其他机器一键清理历史遗留的 `frida-*` 目录；只删除严格匹配 `frida-<32位十六进制>` 的目录，支持 `/Y` 静默运行，并报告跳过（被占用）的目录。
+- 升级时一次性清理旧版本留在系统 Temp 的 MoteDeck 产物：`rc003-app-icons`、`comtypes_cache\MoteDeck-312` / `MoteDeckHidHelper-312`，以及超过 10 分钟的 `remote-mic-native-tests-*` 与 `motedeck-tests-*.log`；其他程序的同名缓存不动。
+- 不新增常驻清理进程：空闲时无额外 CPU/内存开销，磁盘占用在会话结束即释放。
+- 版本号递增至 **0.4.44**；发布仓库仍为 `jackenHjk/JMoteDeck`，安装包为 `MoteDeckSetup-0.4.44-unsigned.exe`。
 
 
 ## [0.4.43] — 2026-12-07（界面文案与卡片名称）

@@ -114,6 +114,7 @@ import uuid
 
 from . import __version__
 from . import dev_session
+from . import frida_temp
 from . import product_identity
 
 SETTINGS_STARTUP_FAILED_EXIT_CODE = 15
@@ -886,6 +887,9 @@ def _handoff_previous_application(
 
 
 def main() -> None:
+    # Must run before any Frida import in this process: Frida reads TMP/TEMP
+    # on first use and leaves a ~52 MB directory behind for every attach.
+    frida_temp.prepare()
     args = dev_session.consume_marker(sys.argv[1:])
     if "--repair-remote-pairing" in args:
         # Disposable child process for the Chromecast pairing repair. WinRT

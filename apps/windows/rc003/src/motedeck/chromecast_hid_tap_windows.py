@@ -19,7 +19,7 @@ import subprocess
 import threading
 import uuid
 
-from . import remote_layout, remote_selection
+from . import frida_temp, remote_layout, remote_selection
 
 
 MODULE = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "umdf" / "microsoft.bluetooth.profiles.hidovergatt.dll"
@@ -395,6 +395,7 @@ class HidTap:
         self.session = self.script = None
         self.pid = self.address = None
         self.symbol = None
+        self._frida_before = None
 
     def _note_symbol(self, **row):
         self.symbol = row
@@ -420,6 +421,9 @@ class HidTap:
                  })))
         self.pid, self.address = pid, address
         try:
+            # Frida extracts ~52 MB of helpers here on every attach. Snapshot
+            # first so close() can remove exactly what this session created.
+            self._frida_before = frida_temp.snapshot()
             self.session = frida.attach(pid)
             self.session.on("detached", lambda *_: self._put(("error", "hid_host_detached", 0.0)))
             self.script = self.session.create_script(source)
@@ -472,6 +476,9 @@ class HidTap:
             except Exception:
                 pass
             self.session = None
+        if self._frida_before is not None:
+            frida_temp.collect(self._frida_before)
+            self._frida_before = None
 
 
 def google_remote_present() -> bool:

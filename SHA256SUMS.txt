@@ -1,0 +1,2 @@
+f28d60558af0c007d2f03e4a6b1fc9f12227542ca88940d7c14da9554b037527  MoteDeckSetup-0.4.44-unsigned.exe
+8eaeccd168d6e447bcc12d36b12a9749f62b2c53bc753024fbb6be7cb8f86ed2  cleanup-frida-temp.bat
