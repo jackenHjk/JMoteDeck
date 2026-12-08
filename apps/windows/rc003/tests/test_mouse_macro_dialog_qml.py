@@ -85,6 +85,17 @@ editing_geometry = engine.evaluate("""(function() {
         height: probeDialog.height,
         hostWidth: probeDialog.hostWindow.width,
         hostHeight: probeDialog.hostWindow.height,
+        hostX: probeDialog.hostWindow.x,
+        hostY: probeDialog.hostWindow.y,
+        screenVirtualX: probeDialog.hostWindow.screenVirtualX,
+        screenVirtualY: probeDialog.hostWindow.screenVirtualY,
+        screenAvailableWidth: probeDialog.hostWindow.screenAvailableWidth,
+        screenAvailableHeight: probeDialog.hostWindow.screenAvailableHeight,
+        headerDrag: !!probeDialog.dragHandle
+            && probeDialog.dragHandle.objectName === 'mouseMacroHeaderDragArea',
+        headerDragWindow: probeDialog.dragWindow === probeDialog.hostWindow,
+        overlayDrag: !!find(
+            probeDialog.overlayWindow.contentItem, 'mouseMacroOverlayDragArea'),
         editorPreferredWidth: probeDialog.editorPreferredWidth,
         editorPreferredHeight: probeDialog.editorPreferredHeight,
         recorderPreferredWidth: probeDialog.recorderPreferredWidth,
@@ -289,13 +300,28 @@ class MouseMacroDialogQmlTests(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertEqual(data['warnings'], 0, data)
 
-        # 弹窗跟随当前屏幕，宽高几乎占满可用区域，但留出边距并且不越界。
+        # 弹窗跟随当前屏幕，宽高占满安全区；宿主与弹窗各自留边距不越界。
         self.assertGreaterEqual(
-            data['width'], min(900, data['screenWidth'] - 64), data)
+            data['width'], min(900, data['screenWidth'] - 96), data)
         self.assertGreaterEqual(
-            data['height'], min(700, data['screenHeight'] - 64), data)
+            data['height'], min(700, data['screenHeight'] - 96), data)
         self.assertLessEqual(data['width'], data['screenWidth'], data)
         self.assertLessEqual(data['height'], data['screenHeight'], data)
+
+        # 宿主窗口不能贴边；标题栏和录制提示窗都能拖动，按钮始终够得到。
+        self.assertGreaterEqual(
+            data['hostX'] - data['screenVirtualX'], 16, data)
+        self.assertGreaterEqual(
+            data['hostY'] - data['screenVirtualY'], 16, data)
+        self.assertLessEqual(
+            data['hostX'] + data['hostWidth'],
+            data['screenVirtualX'] + data['screenAvailableWidth'] - 8, data)
+        self.assertLessEqual(
+            data['hostY'] + data['hostHeight'],
+            data['screenVirtualY'] + data['screenAvailableHeight'] - 8, data)
+        self.assertTrue(data['headerDrag'], data)
+        self.assertTrue(data['headerDragWindow'], data)
+        self.assertTrue(data['overlayDrag'], data)
 
         # 放大的只能是「编辑已录制路径」；空闲/录制宿主保持紧凑。
         self.assertEqual(data['editorPreferredWidth'], 1120, data)

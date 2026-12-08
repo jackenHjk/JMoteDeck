@@ -11,6 +11,9 @@ Dialog {
     property string helpText: ""
     property string closeButtonObjectName: ""
     property bool dismissalEnabled: true
+    // 无边框顶层宿主窗口可挂到这里，标题栏空白区即可拖动整个窗口。
+    property var dragWindow: null
+    property string dragHandleObjectName: ""
 
     parent: Overlay.overlay
     modal: true
@@ -38,6 +41,16 @@ Dialog {
     header: Item {
         implicitHeight: root.tokens.dialogTopPadding
             + root.tokens.dialogTitleHeight + root.tokens.dialogHeaderGap
+        // z 为负让关闭按钮等控件先收到点击；空白处仍能拖动宿主窗口。
+        MouseArea {
+            id: headerDragArea
+            objectName: root.dragHandleObjectName
+            anchors.fill: parent
+            z: -1
+            enabled: root.dragWindow !== null
+            cursorShape: enabled ? Qt.SizeAllCursor : Qt.ArrowCursor
+            onPressed: if (root.dragWindow) root.dragWindow.startSystemMove()
+        }
         RowLayout {
             anchors.left: parent.left
             anchors.right: parent.right
@@ -140,4 +153,6 @@ Dialog {
             compactMinimumWidth: root.tokens.buttonWidth4Chars
         }
     }
+
+    readonly property alias dragHandle: headerDragArea
 }

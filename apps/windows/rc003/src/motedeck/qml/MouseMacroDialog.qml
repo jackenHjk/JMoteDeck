@@ -30,6 +30,9 @@ SettingsDialog {
     parent: editorWindow.contentItem
     height: Math.min(preferredHeight, Math.max(280, parent.height - 32))
     closeButtonObjectName: "mouseMacroCloseButton"
+    // 宿主是无边框顶层窗口，标题栏空白处拖动它，避免贴边后够不到按钮。
+    dragWindow: editorWindow
+    dragHandleObjectName: "mouseMacroHeaderDragArea"
     // 空闲/录制中不需要确认；关闭按钮始终可用。
     standardButtons: root.mode === "editing" ? (Dialog.Ok | Dialog.Cancel) : Dialog.NoButton
     helpText: ""
@@ -57,6 +60,7 @@ SettingsDialog {
 
     // 供离屏契约测试确认录制期间宿主窗口确实隐藏/恢复。
     readonly property alias hostWindow: editorWindow
+    readonly property alias overlayWindow: recordingOverlay
 
     component CompactNumberField: TextField {
         // 副屏坐标可能为负，X/Y 字段必须能输入负数。
@@ -440,17 +444,24 @@ SettingsDialog {
         color: "transparent"
         flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
         readonly property bool editingHost: root.mode === "editing"
+        readonly property int safeMargin: 28
+        readonly property int screenVirtualX: Screen.virtualX
+        readonly property int screenVirtualY: Screen.virtualY
+        readonly property int screenAvailableWidth: Screen.desktopAvailableWidth
+        readonly property int screenAvailableHeight: Screen.desktopAvailableHeight
         width: Math.min(editingHost ? 1160 : 880,
-            Math.max(420, Screen.desktopAvailableWidth - 32))
+            Math.max(320, screenAvailableWidth - safeMargin * 2))
         height: Math.min(editingHost ? 920 : 340,
-            Math.max(280, Screen.desktopAvailableHeight - 32))
+            Math.max(240, screenAvailableHeight - safeMargin * 2))
 
         function centerOnScreen() {
-            const screen = editorWindow.Screen
-            x = Math.round(screen.virtualX
-                + Math.max(0, (screen.desktopAvailableWidth - width) / 2))
-            y = Math.round(screen.virtualY
-                + Math.max(0, (screen.desktopAvailableHeight - height) / 2))
+            const slackX = Math.max(
+                0, (screenAvailableWidth - width - safeMargin * 2) / 2)
+            const slackY = Math.max(
+                0, (screenAvailableHeight - height - safeMargin * 2) / 2)
+            // 始终留出可点击的边缘；窗口比可用区还大时也贴内边缘而不是溢出。
+            x = Math.round(screenVirtualX + safeMargin + slackX)
+            y = Math.round(screenVirtualY + safeMargin + slackY)
         }
 
         onVisibleChanged: if (visible) centerOnScreen()
@@ -481,14 +492,23 @@ SettingsDialog {
         visible: false
         width: 360
         height: 118
-        x: Math.max(0, (Screen.width - width) / 2)
-        y: 42
         flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
         color: "transparent"
 
+        function centerOnScreen() {
+            const screen = recordingOverlay.Screen
+            x = Math.round(screen.virtualX
+                + Math.max(24, (screen.desktopAvailableWidth - width) / 2))
+            // 留在靠上区域但不再贴边；需要时可直接拖动整个提示窗。
+            y = Math.round(screen.virtualY
+                + Math.max(48, screen.desktopAvailableHeight * 0.06))
+        }
+
         onVisibleChanged: {
-            if (visible)
+            if (visible) {
+                centerOnScreen()
                 raise()
+            }
         }
 
         Timer {
@@ -504,6 +524,14 @@ SettingsDialog {
             color: "#20242b"
             border.width: 1
             border.color: "#5b8cff"
+
+            MouseArea {
+                objectName: "mouseMacroOverlayDragArea"
+                anchors.fill: parent
+                z: -1
+                cursorShape: Qt.SizeAllCursor
+                onPressed: recordingOverlay.startSystemMove()
+            }
 
             ColumnLayout {
                 anchors.fill: parent

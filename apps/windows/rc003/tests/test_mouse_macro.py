@@ -447,8 +447,16 @@ class MouseMacroUiContractTests(unittest.TestCase):
             "readonly property real recorderPreferredWidth: 840",
             "preferredWidth: root.mode === \"editing\"",
             "readonly property alias hostWindow: editorWindow",
+            "readonly property alias overlayWindow: recordingOverlay",
             'objectName: "mouseMacroEditorWindow"',
             "parent: editorWindow.contentItem",
+            "dragWindow: editorWindow",
+            'dragHandleObjectName: "mouseMacroHeaderDragArea"',
+            "startSystemMove()",
+            "readonly property int safeMargin: 28",
+            "readonly property int screenAvailableWidth: Screen.desktopAvailableWidth",
+            "function centerOnScreen()",
+            'objectName: "mouseMacroOverlayDragArea"',
             "height: Math.min(preferredHeight, Math.max(280, parent.height - 32))",
             "function hideHostForRecording()",
             "function showHostAfterRecording()",
@@ -497,6 +505,31 @@ class MouseMacroUiContractTests(unittest.TestCase):
             "actionEditorEditMouseMacroButton",
             "mouseMacroNameForText(binding)",
             "mouseMacroDialog.openFor(actionEditor.activeText())",
+        ):
+            self.assertIn(needle, text)
+
+    def test_buttons_page_has_composite_edit_entry(self):
+        qml = Path(__file__).parents[1] / "src" / "motedeck" / "qml" / "ButtonsPage.qml"
+        text = qml.read_text(encoding="utf-8")
+        for needle in (
+            "actionEditorEditCompositeButton",
+            "text: qsTr(\"编辑组合\")",
+            "SettingsController.isCompositeText(\n                        actionEditor.activeText())",
+            "compositeActionDialog.targetRow = actionEditor.rowIndex",
+            "compositeActionDialog.targetTrigger = actionEditor.activeTrigger",
+            "compositeActionDialog.openFor(actionEditor.activeText())",
+        ):
+            self.assertIn(needle, text)
+
+    def test_settings_dialog_supports_draggable_host_window(self):
+        qml = Path(__file__).parents[1] / "src" / "motedeck" / "qml" / "SettingsDialog.qml"
+        text = qml.read_text(encoding="utf-8")
+        for needle in (
+            "property var dragWindow: null",
+            'property string dragHandleObjectName: ""',
+            "id: headerDragArea",
+            "root.dragWindow.startSystemMove()",
+            "readonly property alias dragHandle: headerDragArea",
         ):
             self.assertIn(needle, text)
 

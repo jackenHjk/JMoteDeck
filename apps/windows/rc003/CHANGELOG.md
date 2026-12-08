@@ -17,6 +17,8 @@
 - 新增根目录 `cleanup-frida-temp.bat`：可复制到其他机器一键清理历史遗留的 `frida-*` 目录；只删除严格匹配 `frida-<32位十六进制>` 的目录，支持 `/Y` 静默运行，并报告跳过（被占用）的目录。
 - 升级时一次性清理旧版本留在系统 Temp 的 MoteDeck 产物：`rc003-app-icons`、`comtypes_cache\MoteDeck-312` / `MoteDeckHidHelper-312`，以及超过 10 分钟的 `remote-mic-native-tests-*` 与 `motedeck-tests-*.log`；其他程序的同名缓存不动。
 - 不新增常驻清理进程：空闲时无额外 CPU/内存开销，磁盘占用在会话结束即释放。
+- 鼠标路径独立编辑窗口按安全边距居中，标题栏、录制提示窗都支持拖动，避免贴到屏幕边缘后够不到关闭或确定保存按钮。
+- 按钮编辑面板为已保存的组合动作新增「编辑组合」直达入口，不必再切到「其他」分类找「组合动作」；保存链路与原分类入口一致。
 - 版本号递增至 **0.4.44**；发布仓库仍为 `jackenHjk/JMoteDeck`，安装包为 `MoteDeckSetup-0.4.44-unsigned.exe`。
 
 

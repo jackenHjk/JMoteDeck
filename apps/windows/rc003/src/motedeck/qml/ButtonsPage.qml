@@ -2659,6 +2659,19 @@ Item {
                     }
                 }
 
+                CompactButton {
+                    objectName: "actionEditorEditCompositeButton"
+                    tokens: root.tokens
+                    text: qsTr("编辑组合")
+                    visible: SettingsController.isCompositeText(
+                        actionEditor.activeText())
+                    onClicked: {
+                        compositeActionDialog.targetRow = actionEditor.rowIndex
+                        compositeActionDialog.targetTrigger = actionEditor.activeTrigger
+                        compositeActionDialog.openFor(actionEditor.activeText())
+                    }
+                }
+
                 Item { Layout.fillWidth: true }
                 CompactButton {
                     objectName: "actionEditorSaveButton"
