@@ -198,9 +198,9 @@ Vokie 原生支持外接语音设备，MoteDeck 按它的插件协议做了适�
 
 到本仓库 [Releases](https://github.com/jackenHjk/JMoteDeck/releases) 下载最新的 `MoteDeckSetup-<版本号>-unsigned.exe`；如需了解源项目说明，可访问 [源项目地址](https://hzdavy.github.io/MoteDeck/)。
 
-当前正式版为 **0.4.44**（JMoteDeck，基于源项目 v0.4.4 基线）。直接下载 [MoteDeckSetup-0.4.44-unsigned.exe](https://github.com/jackenHjk/JMoteDeck/releases/download/v0.4.44/MoteDeckSetup-0.4.44-unsigned.exe)，或到[本版发布页](https://github.com/jackenHjk/JMoteDeck/releases/tag/v0.4.44)查看版本说明与后续更新。发布页同时提供 `SHA256SUMS.txt`，下载后可用 `Get-FileHash -Algorithm SHA256` 核对文件。
+当前正式版为 **0.4.45**（JMoteDeck，基于源项目 v0.4.4 基线的本地递增；上游已发布 v0.4.5，本次未合并）。直接下载 [MoteDeckSetup-0.4.45-unsigned.exe](https://github.com/jackenHjk/JMoteDeck/releases/download/v0.4.45/MoteDeckSetup-0.4.45-unsigned.exe)，或到[本版发布页](https://github.com/jackenHjk/JMoteDeck/releases/tag/v0.4.45)查看版本说明与后续更新。发布页同时提供 `SHA256SUMS.txt`，下载后可用 `Get-FileHash -Algorithm SHA256` 核对文件。
 
-源项目正式版为 **0.4.4**，可从 [HZDavy/MoteDeck Releases](https://github.com/HZDavy/MoteDeck/releases) 获取；JMoteDeck 的定制改动与发布记录以本仓库为准。
+源项目最新正式版为 **0.4.5**，可从 [HZDavy/MoteDeck Releases](https://github.com/HZDavy/MoteDeck/releases) 获取；JMoteDeck 的定制改动与发布记录以本仓库为准。
 
 需要 Vokie 插件时，下载[最新版 MoteDeck2Vokie-0.2.1.zip](https://github.com/HZDavy/MoteDeck/releases/latest/download/MoteDeck2Vokie-0.2.1.zip)，也可以直接在软件「语音」页的「外部应用程序支持」里点「下载插件」。
 
@@ -377,4 +377,4 @@ Windows 客户端（MoteDeck）在 GPL-3.0 条件下基于 [`nijez/open-voice-br
   </tr>
 </table>
 
-> JMoteDeck **0.4.44** 是基于源项目 `HZDavy/MoteDeck` v0.4.4 合并本地定制的构建。保留设备页「蓝牙服务」卡片、手动/自动配对修复与 Chromecast 身份确认修复；「已连接但无电量」3 秒内自动修复，修复后全自动监控重连并重启服务；服务停止期间遥控器回连自动拉起服务，无需手动点「启动服务」；按物理按键合并抖动边沿，弱信号下一次按键只翻一页；系统「已配对（未连接）」不再误显示连接中；侧栏新增蓝牙信号强度组件。新增「用户」页管理多只遥控各自独立的按键与语音方案，按键/语音页标题显示当前用户；按键与语音备份/导入统一到用户页，一份配置携带用户身份，跨用户导入必须二次确认。「录制鼠标路径」支持完整轨迹、微抖动过滤、多屏负坐标、Shift 选首尾批量删除与撤销，录制窗口紧凑、编辑窗口放大；组合动作支持备注、复用已保存动作与鼠标路径改名同步；点击映射卡片的单击/双击/长按格可直接落到该触发器，卡片直接显示保存的鼠标路径名与组合动作备注；语音配置档案改用「遥控器话筒 / 电脑麦克风」说明，用户页标题与说明改为基线对齐；鼠标路径独立窗口按安全边距居中且可拖动，已保存组合动作可在编辑面板直接打开编辑。安装包内置 WinUHid 虚拟键盘驱动包，并已整合上游 0.4.0–0.4.4 的关闭应用、聚焦输入框、组合动作、更新弹窗排版与缓存、谷歌遥控器符号下载系统代理适配、语音/电量开机恢复与双模遥控器 BLE 优先识别。发布附件为 `MoteDeckSetup-0.4.44-unsigned.exe`。详见 [CHANGELOG](apps/windows/rc003/CHANGELOG.md)。
+> JMoteDeck **0.4.45** 是基于源项目 `HZDavy/MoteDeck` v0.4.4 合并本地定制的构建。保留设备页「蓝牙服务」卡片、手动/自动配对修复与 Chromecast 身份确认修复；「已连接但无电量」3 秒内自动修复，修复后全自动监控重连并重启服务；服务停止期间遥控器回连自动拉起服务，无需手动点「启动服务」；按物理按键合并抖动边沿，弱信号下一次按键只翻一页；系统「已配对（未连接）」不再误显示连接中；侧栏新增蓝牙信号强度组件。新增「用户」页管理多只遥控各自独立的按键与语音方案，按键/语音页标题显示当前用户；按键与语音备份/导入统一到用户页，一份配置携带用户身份，跨用户导入必须二次确认。「录制鼠标路径」支持完整轨迹、微抖动过滤、多屏负坐标、Shift 选首尾批量删除与撤销，录制窗口紧凑、编辑窗口放大；组合动作支持备注、复用已保存动作与鼠标路径改名同步；点击映射卡片的单击/双击/长按格可直接落到该触发器，卡片直接显示保存的鼠标路径名与组合动作备注；语音配置档案改用「遥控器话筒 / 电脑麦克风」说明，用户页标题与说明改为基线对齐；鼠标路径独立窗口按安全边距居中且可拖动，已保存组合动作可在编辑面板直接打开编辑。本版把用户页「重新读取」改为「保存当前配置」并在保存后刷新设备列表，消除「待重新读取」误解；展开动作分类后立即可点，修复偶发点击「组合动作」不弹窗；组合动作底部新增常驻「选择已保存的动作」入口，载入后可在上方直接修改或确定，取消按钮可正常关闭；鼠标路径弹窗改为「创建新方案 / 选择已保存的方案」左右等高卡片，主按钮改为「开始录制新的方案」；组合动作目录兜底补齐引擎支持的全部单一动作（含聚焦输入框与 Quicker）。安装包内置 WinUHid 虚拟键盘驱动包，并已整合上游 0.4.0–0.4.4 的关闭应用、聚焦输入框、组合动作、更新弹窗排版与缓存、谷歌遥控器符号下载系统代理适配、语音/电量开机恢复与双模遥控器 BLE 优先识别。发布附件为 `MoteDeckSetup-0.4.45-unsigned.exe`。详见 [CHANGELOG](apps/windows/rc003/CHANGELOG.md)。

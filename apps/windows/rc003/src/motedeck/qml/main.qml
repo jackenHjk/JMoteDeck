@@ -1453,6 +1453,7 @@ ApplicationWindow {
                                 ButtonsPage {
                                     enabled: !SettingsController.configurationReadOnly
                                     tokens: window.tokens
+                                    mainWindow: window
                                     backTabTarget: voiceTabButton
                                     tabTarget: deviceTabButton
                                 }

@@ -36,15 +36,21 @@ Item {
         preferredWidth: 420
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
-        title: qsTr("重新读取当前配置？")
+        title: qsTr("保存当前配置到该用户？")
         property string pendingKey: ""
         property string pendingLabel: ""
         onAccepted: {
             const label = pendingLabel
-            root.feedbackText = SettingsController.recaptureRemoteUserSettings(
+            const saved = SettingsController.recaptureRemoteUserSettings(
                 pendingKey)
-                ? qsTr("已把当前按键和语音配置保存到「%1」。").arg(label)
-                : qsTr("保存失败，请重试。")
+            if (!saved) {
+                root.feedbackText = qsTr("保存失败，请重试。")
+                return
+            }
+            // 这里的“保存配置”和遥控器设备列表的“待重新读取”是两件事：
+            // 保存成功后顺手刷新一次已配对设备，状态提示才会跟着消失。
+            SettingsController.refreshRemoteDevices()
+            root.feedbackText = qsTr("已把当前按键和语音配置保存到「%1」，正在重新读取设备列表。").arg(label)
         }
         contentItem: UiLabel {
             tokens: root.tokens
@@ -227,7 +233,7 @@ Item {
                                 id: recaptureButton
                                 objectName: "recaptureRemoteUserButton" + index
                                 tokens: root.tokens
-                                text: qsTr("重新读取")
+                                text: qsTr("保存当前配置")
                                 enabled: !SettingsController.remoteSelectionBusy
                                     && !SettingsController.configurationReadOnly
                                 Accessible.name: qsTr("把当前按键和语音配置保存到 %1").arg(

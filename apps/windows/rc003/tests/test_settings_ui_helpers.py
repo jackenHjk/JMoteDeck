@@ -1237,6 +1237,13 @@ class CompositeActionDisplayTests(unittest.TestCase):
         self.assertEqual(restored.kind, key_mapping.ActionKind.COMPOSITE)
         self.assertEqual(restored.steps, action.steps)
 
+    def test_composite_catalog_includes_focus_input(self):
+        # 组合动作必须能调用任何独立动作；聚焦输入框是最常被漏掉的一项。
+        catalog = {kind for kind, _, _ in settings_ui.composite_step_catalog()}
+        self.assertIn("focus_input", catalog)
+        self.assertIn("mouse_macro", catalog)
+        self.assertIn("switch_to_application", catalog)
+
     def test_composite_with_mouse_macro_round_trip(self):
         macro = mouse_macro.action_for_steps(
             [

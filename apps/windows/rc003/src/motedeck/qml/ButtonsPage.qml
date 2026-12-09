@@ -17,6 +17,8 @@ Item {
     // 用来在编辑面板打开期间转发鼠标位置（见 editorHoverScenePos）。
     objectName: "buttonsPageRoot"
     property var tokens
+    // 主窗口引用只用于把独立弹窗锚定回主窗口，不做任何业务读写。
+    property var mainWindow: null
     MappingAppPickerDialog { id: mappingAppPickerDialog; tokens: root.tokens }
     // 「启动应用」单选用这个窗口，和多应用配置那个互不影响。
     LaunchAppPickerDialog {
@@ -161,6 +163,7 @@ Item {
     MouseMacroDialog {
         id: mouseMacroDialog
         tokens: root.tokens
+        mainWindow: root.mainWindow
         property int targetRow: -1
         property string targetTrigger: "single_click"
         onStepsAccepted: function(text) {
@@ -2511,8 +2514,10 @@ Item {
                             }
                         }
 
-                        // 折叠动画容器：收起时高度收到 0，展开时撑到列表
-                        // 自然高度，收和放走同一段过渡。
+                        // 折叠容器：点开分类后动作项必须立即可见、可点。
+                        // 旧版用 160ms 高度动画 + visible: height > 0，用户
+                        // 展开后马上点「组合动作」时点击会被动画吞掉，所以
+                        // 这里不做过渡，展开当帧就给足高度。
                         Item {
                             id: sectionItemsClip
                             Layout.fillWidth: true
@@ -2521,13 +2526,7 @@ Item {
                             implicitHeight: expanded
                                 ? sectionItemsColumn.implicitHeight : 0
                             clip: true
-                            visible: height > 0
-                            Behavior on implicitHeight {
-                                NumberAnimation {
-                                    duration: 160
-                                    easing.type: Easing.OutCubic
-                                }
-                            }
+                            visible: expanded
 
                             ColumnLayout {
                                 id: sectionItemsColumn

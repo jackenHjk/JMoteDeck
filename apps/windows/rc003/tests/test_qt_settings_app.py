@@ -10274,14 +10274,17 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn("voiceUserBadge", self.voice_qml)
         self.assertIn("SettingsController.activeRemoteUserName", self.buttons_qml)
         self.assertIn("SettingsController.activeRemoteUserName", self.voice_qml)
-        # 用户列表的「重新读取」按钮必须走二次确认，再保存当前配置。
+        # 用户列表的「保存当前配置」按钮必须走二次确认；保存成功后还要刷新
+        # 已配对设备列表，否则设备行的「待重新读取」提示不会消失。
         qml_dir = Path(qt_settings_app.__file__).resolve().parent / "qml"
         users_qml = (qml_dir / "UsersPage.qml").read_text(encoding="utf-8")
         self.assertIn("recaptureRemoteUserButton", users_qml)
         self.assertIn("recaptureUserConfirmDialog", users_qml)
         self.assertIn("Dialog.Ok | Dialog.Cancel", users_qml)
+        self.assertIn("保存当前配置", users_qml)
         self.assertIn(
             "SettingsController.recaptureRemoteUserSettings", users_qml)
+        self.assertIn("SettingsController.refreshRemoteDevices()", users_qml)
         # 按键 / 语音配置的一次性备份、导入统一收归用户列表；跨用户导入必确认。
         for needle in (
             "exportRemoteUserButton",
@@ -10301,6 +10304,33 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             "onRemoteConnectedNotificationRequested", self.main_qml)
         self.assertIn(", 3000)", self.main_qml)
         self.assertIn("lastMessageKind", self.main_qml)
+
+    def test_composite_catalog_falls_back_to_every_supported_single_action(self):
+        # 已安装实例里的后端是冻结构建，升级 QML 后后端目录可能仍旧；弹窗
+        # 自己补齐引擎支持的单一动作，至少不能把「聚焦输入框」弄丢。
+        qml_dir = Path(qt_settings_app.__file__).resolve().parent / "qml"
+        qml = (qml_dir / "CompositeActionDialog.qml").read_text(encoding="utf-8")
+        self.assertIn("normalizeCatalog(", qml)
+        self.assertIn(
+            "catalog = normalizeCatalog(SettingsController.compositeStepCatalog())",
+            qml,
+        )
+        self.assertIn('kind: "focus_input"', qml)
+        self.assertIn("focusConfigRequested()", qml)
+        for kind in (
+            "quicker_uri", "open_application", "switch_to_application",
+            "close_application", "key_combo", "mouse_macro",
+            "open_chrome", "open_edge", "open_wechat", "open_wecom",
+            "open_slack", "open_codex", "open_claude", "open_cmux",
+            "open_cursor", "open_zed", "open_netease_music",
+            "open_remote_mic", "app_switcher", "context_menu",
+            "system_volume_up", "system_volume_down", "system_volume_mute",
+            "play_pause", "show_desktop", "escape", "return",
+            "delete_backward", "arrow_up", "arrow_down", "arrow_left",
+            "arrow_right", "mouse_left_click", "mouse_right_click",
+            "mouse_middle_click",
+        ):
+            self.assertIn(f'kind: "{kind}"', qml)
 
     def test_duplicate_launch_restore_runs_through_the_qt_window(self):
         self.assertIn(
@@ -10759,6 +10789,9 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn("actionEditor.buttonId", self.buttons_qml)
         self.assertEqual(self.buttons_qml.count("cardId: buttonId"), 2)
         self.assertIn('objectName: "actionEditorDialog"', self.buttons_qml)
+        # 展开分类后动作项必须当帧可点；高度动画曾经把第一下点击吞掉。
+        self.assertNotIn("Behavior on implicitHeight", self.buttons_qml)
+        self.assertIn("visible: expanded", self.buttons_qml)
         self.assertIn('readonly property string headerText: buttonName.length > 0', self.buttons_qml)
         self.assertIn('text: actionEditor.headerText', self.buttons_qml)
         self.assertIn("ShortcutRecorderDialog {", self.buttons_qml)

@@ -455,7 +455,14 @@ class MouseMacroUiContractTests(unittest.TestCase):
             "startSystemMove()",
             "readonly property int safeMargin: 28",
             "readonly property int screenAvailableWidth: Screen.desktopAvailableWidth",
+            "function boundsForHost()",
+            "function clampPosition(value, lower, upper)",
+            "root.mainWindow.screen",
+            "root.mainWindow.x + (root.mainWindow.width - width) / 2",
             "function centerOnScreen()",
+            "function boundsForOverlay()",
+            "root.mainWindow.y + 48",
+            "transientParent: null",
             'objectName: "mouseMacroOverlayDragArea"',
             "height: Math.min(preferredHeight, Math.max(280, parent.height - 32))",
             "function hideHostForRecording()",
@@ -585,11 +592,48 @@ class MouseMacroUiContractTests(unittest.TestCase):
             "property bool nameEdited: false",
             "objectName: \"compositeNameField\"",
             "objectName: \"compositeSavedActionCombo\"",
+            "objectName: \"compositeSavedLabel\"",
+            "onRejected: root.reject()",
+            "anchors.leftMargin: root.leftPadding",
+            "footer: Item {",
+            "DialogButtonBox {",
             "SettingsController.savedCompositeActions",
             "SettingsController.compositeNameForText",
             "JSON.stringify(payload), name)",
         ):
             self.assertIn(needle, text)
+
+    def test_dialogs_distinguish_new_entry_from_saved_entry(self):
+        qml_dir = Path(__file__).parents[1] / "src" / "motedeck" / "qml"
+        mouse = (qml_dir / "MouseMacroDialog.qml").read_text(encoding="utf-8")
+        composite = (qml_dir / "CompositeActionDialog.qml").read_text(encoding="utf-8")
+        buttons = (qml_dir / "ButtonsPage.qml").read_text(encoding="utf-8")
+        main = (qml_dir / "main.qml").read_text(encoding="utf-8")
+        for needle in (
+            "property var mainWindow: null",
+            "root.mainWindow.screen",
+            "root.mainWindow.x + (root.mainWindow.width - width) / 2",
+            "root.mainWindow.y + 48",
+            'text: qsTr("选择已保存的方案")',
+            "root.loadedFromSaved && !root.editingStarted",
+            '? qsTr("路径名称（可修改）") : qsTr("新路径名称")',
+        ):
+            self.assertIn(needle, mouse)
+        for needle in (
+            "property bool loadedFromSaved: false",
+            "property bool editingStarted: false",
+            'qsTr("选择已保存的动作")',
+            "visible: root.loadedFromSaved && !root.editingStarted",
+            'text: qsTr("名称 / 备注")',
+            "必填，最多 12 个字符；新建动作在这里命名",
+        ):
+            self.assertIn(needle, composite)
+        for needle in (
+            "property var mainWindow: null",
+            "mainWindow: root.mainWindow",
+        ):
+            self.assertIn(needle, buttons)
+        self.assertIn("mainWindow: window", main)
 
     def test_buttons_page_links_mouse_macro_dialog_to_composite(self):
         qml = Path(__file__).parents[1] / "src" / "motedeck" / "qml" / "ButtonsPage.qml"

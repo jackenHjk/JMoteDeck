@@ -37,6 +37,12 @@ SettingsDialog {
     standardButtons: root.mode === "editing" ? (Dialog.Ok | Dialog.Cancel) : Dialog.NoButton
     helpText: ""
 
+    // 主窗口引用只用于把独立窗口锚定回主窗口，不做业务读写。
+    property var mainWindow: null
+    // 新建路径不显示“选择已保存”；载入已保存路径后，一旦开始修改也立即隐藏。
+    property bool loadedFromSaved: false
+    property bool editingStarted: false
+
     // idle：尚未录制；recording：正在录制；editing：已有路径可编辑。
     property string mode: "idle"
     readonly property bool recording: root.mode === "recording"
@@ -199,6 +205,8 @@ SettingsDialog {
         actionName = SettingsController.mouseMacroNameForText(source)
         resetSelection(steps.length > 0 ? 0 : -1)
         mode = steps.length > 0 ? "editing" : "idle"
+        loadedFromSaved = steps.length > 0
+        editingStarted = false
         root.open()
     }
 
@@ -242,6 +250,7 @@ SettingsDialog {
         })
         errorText = ""
         noticeText = ""
+        editingStarted = true
     }
 
     function removeSteps(indices) {
@@ -252,6 +261,7 @@ SettingsDialog {
         }
         if (ordered.length === 0)
             return 0
+        editingStarted = true
         ordered.sort(function(a, b) { return a - b })
         const entries = []
         for (const i of ordered)
@@ -304,6 +314,7 @@ SettingsDialog {
     function undoDelete() {
         if (!hasUndo)
             return
+        editingStarted = true
         const last = undoStack[undoStack.length - 1]
         const entries = (last.entries || [{ index: last.index, item: last.item }])
             .slice()
@@ -331,6 +342,7 @@ SettingsDialog {
         const target = index + delta
         if (index < 0 || target < 0 || target >= steps.length)
             return
+        editingStarted = true
         preserveScroll(function() {
             const next = steps.slice()
             const moved = next.splice(index, 1)[0]
@@ -347,6 +359,7 @@ SettingsDialog {
     }
 
     function addStep(kind) {
+        editingStarted = true
         let item
         if (kind === "move")
             item = { kind: "move", x: 0, y: 0, duration_ms: 200, button: "" }
@@ -380,6 +393,9 @@ SettingsDialog {
     }
 
     function startRecording() {
+        // 重新录制视为新建：不再把旧步骤当作“已保存路径”展示。
+        loadedFromSaved = false
+        editingStarted = false
         errorText = ""
         noticeText = ""
         undoStack = []
@@ -410,6 +426,8 @@ SettingsDialog {
         }
         steps = Array.isArray(parsed) ? parsed : []
         resetModel()
+        loadedFromSaved = false
+        editingStarted = false
         undoStack = []
         noticeText = ""
         resetSelection(steps.length > 0 ? 0 : -1)
@@ -435,8 +453,8 @@ SettingsDialog {
     }
 
     // 独立的无边框宿主窗口：编辑已录制路径时放大；空闲/录制中紧凑，
-    // 录制期间整个宿主隐藏。尺寸跟随当前屏幕并留出安全边距，多屏时
-    // 按该窗口所在的屏幕居中，小屏也不会超出可用区域。
+    // 录制期间整个宿主隐藏。优先相对主窗口居中，回退到当前屏幕居中；
+    // 两种情况下都留出安全边距，不会跑到屏幕最右侧。
     Window {
         id: editorWindow
         objectName: "mouseMacroEditorWindow"
@@ -454,14 +472,38 @@ SettingsDialog {
         height: Math.min(editingHost ? 920 : 340,
             Math.max(240, screenAvailableHeight - safeMargin * 2))
 
+        function boundsForHost() {
+            const screen = (root.mainWindow && root.mainWindow.screen)
+                ? root.mainWindow.screen : editorWindow.Screen
+            return {
+                x: screen.virtualX,
+                y: screen.virtualY,
+                width: screen.desktopAvailableWidth,
+                height: screen.desktopAvailableHeight
+            }
+        }
+
+        function clampPosition(value, lower, upper) {
+            return Math.round(Math.min(Math.max(value, lower), Math.max(lower, upper)))
+        }
+
         function centerOnScreen() {
-            const slackX = Math.max(
-                0, (screenAvailableWidth - width - safeMargin * 2) / 2)
-            const slackY = Math.max(
-                0, (screenAvailableHeight - height - safeMargin * 2) / 2)
-            // 始终留出可点击的边缘；窗口比可用区还大时也贴内边缘而不是溢出。
-            x = Math.round(screenVirtualX + safeMargin + slackX)
-            y = Math.round(screenVirtualY + safeMargin + slackY)
+            const bounds = boundsForHost()
+            const targetX = root.mainWindow
+                ? root.mainWindow.x + (root.mainWindow.width - width) / 2
+                : bounds.x + safeMargin
+                    + Math.max(0, (bounds.width - width - safeMargin * 2) / 2)
+            const targetY = root.mainWindow
+                ? root.mainWindow.y + (root.mainWindow.height - height) / 2
+                : bounds.y + safeMargin
+                    + Math.max(0, (bounds.height - height - safeMargin * 2) / 2)
+            // 主窗口居中后仍夹在屏幕安全区内，小屏也不会溢出或贴边。
+            x = clampPosition(
+                targetX, bounds.x + safeMargin,
+                bounds.x + bounds.width - width - safeMargin)
+            y = clampPosition(
+                targetY, bounds.y + safeMargin,
+                bounds.y + bounds.height - height - safeMargin)
         }
 
         onVisibleChanged: if (visible) centerOnScreen()
@@ -492,16 +534,40 @@ SettingsDialog {
         visible: false
         width: 360
         height: 118
+        // 宿主窗口录制时会隐藏；不能让它成为本提示窗的 transientParent，
+        // 否则宿主一隐藏就会把「结束录制」提示窗一起带隐。
+        transientParent: null
         flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
         color: "transparent"
 
+        function boundsForOverlay() {
+            const screen = (root.mainWindow && root.mainWindow.screen)
+                ? root.mainWindow.screen : recordingOverlay.Screen
+            return {
+                x: screen.virtualX,
+                y: screen.virtualY,
+                width: screen.desktopAvailableWidth,
+                height: screen.desktopAvailableHeight
+            }
+        }
+
+        function clampPosition(value, lower, upper) {
+            return Math.round(Math.min(Math.max(value, lower), Math.max(lower, upper)))
+        }
+
         function centerOnScreen() {
-            const screen = recordingOverlay.Screen
-            x = Math.round(screen.virtualX
-                + Math.max(24, (screen.desktopAvailableWidth - width) / 2))
-            // 留在靠上区域但不再贴边；需要时可直接拖动整个提示窗。
-            y = Math.round(screen.virtualY
-                + Math.max(48, screen.desktopAvailableHeight * 0.06))
+            const bounds = boundsForOverlay()
+            // 跟随主窗口靠上区域，仍夹在屏幕安全区内；可直接拖动。
+            const targetX = root.mainWindow
+                ? root.mainWindow.x + (root.mainWindow.width - width) / 2
+                : bounds.x + Math.max(24, (bounds.width - width) / 2)
+            const targetY = root.mainWindow
+                ? root.mainWindow.y + 48
+                : bounds.y + Math.max(48, bounds.height * 0.06)
+            x = clampPosition(
+                targetX, bounds.x + 24, bounds.x + bounds.width - width - 24)
+            y = clampPosition(
+                targetY, bounds.y + 48, bounds.y + bounds.height - height - 48)
         }
 
         onVisibleChanged: {
@@ -574,8 +640,108 @@ SettingsDialog {
             kind: noteKind
             Layout.fillWidth: true
             visible: root.mode === "idle"
-            text: qsTr("点击「开始录制」开始。移动鼠标、点击左右键即可录制；按右 Ctrl 或顶层提示窗的「结束录制」停止。")
+            text: qsTr("新建方案从零录制；已保存方案只用于载入，不会覆盖原方案。")
             wrapMode: Text.WordWrap
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Rectangle {
+                objectName: "mouseMacroCreateCard"
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: createCardColumn.implicitHeight + 20
+                visible: root.mode === "idle"
+                implicitHeight: createCardColumn.implicitHeight + 20
+                radius: root.tokens ? root.tokens.cornerRadiusCard : 8
+                color: root.tokens ? root.tokens.accentSoft : "#eef3ff"
+                border.width: 1
+                border.color: root.tokens ? root.tokens.accent : "#5b8cff"
+                ColumnLayout {
+                    id: createCardColumn
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 6
+                    UiLabel {
+                        objectName: "mouseMacroCreateHeader"
+                        tokens: root.tokens
+                        kind: sectionTitleKind
+                        Layout.fillWidth: true
+                        text: qsTr("创建新方案")
+                    }
+                    UiLabel {
+                        tokens: root.tokens
+                        kind: noteKind
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        text: qsTr("移动鼠标、点击左右键即可录制；按右 Ctrl 或顶层提示窗的「结束录制」停止。")
+                    }
+                    Button {
+                        objectName: "mouseMacroStartButton"
+                        text: qsTr("开始录制新的方案")
+                        Layout.preferredWidth: 220
+                        Layout.preferredHeight: 44
+                        font.pixelSize: root.tokens
+                            ? Math.max(root.tokens.fontSizeBody, 15) : 15
+                        onClicked: root.startRecording()
+                    }
+                }
+            }
+
+            Rectangle {
+                objectName: "mouseMacroSavedCard"
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                // 与左侧卡片等高，内容在卡片内垂直居中。
+                Layout.preferredHeight: createCardColumn.implicitHeight + 20
+                visible: root.mode !== "recording"
+                    && (root.mode === "idle"
+                        || (root.loadedFromSaved && !root.editingStarted))
+                implicitHeight: savedCardColumn.implicitHeight + 16
+                radius: root.tokens ? root.tokens.cornerRadiusCard : 8
+                color: root.tokens ? root.tokens.surface : "white"
+                border.width: 1
+                border.color: root.tokens ? root.tokens.border : "#cccccc"
+                ColumnLayout {
+                    id: savedCardColumn
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 4
+                    Item { Layout.fillHeight: true }
+                    UiLabel {
+                        objectName: "mouseMacroSavedHeader"
+                        tokens: root.tokens
+                        kind: noteKind
+                        Layout.fillWidth: true
+                        font.pixelSize: root.tokens
+                            ? root.tokens.fontSizeSmall : 11
+                        color: root.tokens ? root.tokens.textSecondary : "#666666"
+                        text: qsTr("选择已保存的方案")
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        ComboBox {
+                            objectName: "mouseMacroSavedCombo"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 26
+                            font.pixelSize: root.tokens
+                                ? root.tokens.fontSizeSmall : 11
+                            model: root.savedMacros
+                            textRole: "name"
+                            currentIndex: -1
+                            onActivated: function(index) {
+                                const item = root.savedMacros[index]
+                                if (item && item.text)
+                                    root.openFor(item.text)
+                            }
+                        }
+                    }
+                    Item { Layout.fillHeight: true }
+                }
+            }
         }
 
         Rectangle {
@@ -606,32 +772,11 @@ SettingsDialog {
 
         RowLayout {
             Layout.fillWidth: true
-            visible: root.mode !== "recording"
-            spacing: 6
-            Label {
-                text: qsTr("已保存")
-                font.pixelSize: root.tokens ? root.tokens.fontSizeControl : 13
-            }
-            ComboBox {
-                objectName: "mouseMacroSavedCombo"
-                Layout.fillWidth: true
-                model: root.savedMacros
-                textRole: "name"
-                currentIndex: -1
-                onActivated: function(index) {
-                    const item = root.savedMacros[index]
-                    if (item && item.text)
-                        root.openFor(item.text)
-                }
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
             visible: root.mode === "editing"
             spacing: 6
             Label {
-                text: qsTr("操作名称")
+                text: root.loadedFromSaved
+                    ? qsTr("路径名称（可修改）") : qsTr("新路径名称")
                 font.pixelSize: root.tokens ? root.tokens.fontSizeControl : 13
             }
             TextField {
@@ -642,7 +787,10 @@ SettingsDialog {
                 text: root.actionName
                 font.family: root.tokens ? root.tokens.fontFamily : "Microsoft YaHei UI"
                 font.pixelSize: root.tokens ? root.tokens.fontSizeControl : 13
-                onTextEdited: root.actionName = text
+                onTextEdited: {
+                    root.actionName = text
+                    root.editingStarted = true
+                }
                 background: Rectangle {
                     radius: root.tokens ? root.tokens.cornerRadiusControl : 4
                     color: root.tokens ? root.tokens.fieldBackground : "white"
@@ -659,8 +807,9 @@ SettingsDialog {
             visible: root.mode !== "recording"
             spacing: 6
             Button {
-                objectName: "mouseMacroStartButton"
-                text: root.mode === "editing" ? qsTr("重新录制") : qsTr("开始录制")
+                objectName: "mouseMacroRestartButton"
+                visible: root.mode === "editing"
+                text: qsTr("重新录制")
                 onClicked: root.startRecording()
             }
             Button {

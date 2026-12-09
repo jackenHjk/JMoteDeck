@@ -19,7 +19,50 @@ SettingsDialog {
     property string actionName: ""
     // 用户手动改过备注后，不再用鼠标路径名称覆盖它。
     property bool nameEdited: false
+    // 已保存动作只在刚载入、尚未开始修改时可选；新建动作不显示该入口。
+    property bool loadedFromSaved: false
+    property bool editingStarted: false
     property var catalog: []
+    // 后端目录来自编译后的 SettingsController；已安装实例如果比源码旧，
+    // 这里兜底补齐引擎本来就支持的单一动作，避免「聚焦输入框」等项消失。
+    readonly property var fallbackCatalog: [
+        { kind: "focus_input", label: qsTr("聚焦输入框"), param: "none" },
+        { kind: "quicker_uri", label: qsTr("Quicker 动作"), param: "uri" },
+        { kind: "open_application", label: qsTr("启动应用"), param: "application" },
+        { kind: "switch_to_application", label: qsTr("切换到指定应用"), param: "switch_application" },
+        { kind: "close_application", label: qsTr("关闭应用"), param: "close" },
+        { kind: "key_combo", label: qsTr("快捷键"), param: "hotkey" },
+        { kind: "mouse_macro", label: qsTr("录制鼠标路径"), param: "mouse_macro" },
+        { kind: "open_chrome", label: qsTr("打开 Chrome"), param: "none" },
+        { kind: "open_edge", label: qsTr("打开 Edge"), param: "none" },
+        { kind: "open_wechat", label: qsTr("打开微信"), param: "none" },
+        { kind: "open_wecom", label: qsTr("打开企业微信"), param: "none" },
+        { kind: "open_slack", label: qsTr("打开 Slack"), param: "none" },
+        { kind: "open_codex", label: qsTr("打开 Codex"), param: "none" },
+        { kind: "open_claude", label: qsTr("打开 Claude"), param: "none" },
+        { kind: "open_cmux", label: qsTr("打开 cmux 终端"), param: "none" },
+        { kind: "open_cursor", label: qsTr("打开 Cursor"), param: "none" },
+        { kind: "open_zed", label: qsTr("打开 Zed"), param: "none" },
+        { kind: "open_netease_music", label: qsTr("打开网易云音乐"), param: "none" },
+        { kind: "open_remote_mic", label: qsTr("打开 MoteDeck"), param: "none" },
+        { kind: "app_switcher", label: qsTr("应用切换"), param: "none" },
+        { kind: "context_menu", label: qsTr("右键菜单"), param: "none" },
+        { kind: "system_volume_up", label: qsTr("系统音量 +"), param: "none" },
+        { kind: "system_volume_down", label: qsTr("系统音量 −"), param: "none" },
+        { kind: "system_volume_mute", label: qsTr("系统静音"), param: "none" },
+        { kind: "play_pause", label: qsTr("播放 / 暂停"), param: "none" },
+        { kind: "show_desktop", label: qsTr("显示桌面"), param: "none" },
+        { kind: "escape", label: "Escape", param: "none" },
+        { kind: "return", label: qsTr("回车"), param: "none" },
+        { kind: "delete_backward", label: qsTr("退格"), param: "none" },
+        { kind: "arrow_up", label: qsTr("方向上"), param: "none" },
+        { kind: "arrow_down", label: qsTr("方向下"), param: "none" },
+        { kind: "arrow_left", label: qsTr("方向左"), param: "none" },
+        { kind: "arrow_right", label: qsTr("方向右"), param: "none" },
+        { kind: "mouse_left_click", label: qsTr("鼠标左键单击"), param: "none" },
+        { kind: "mouse_right_click", label: qsTr("鼠标右键单击"), param: "none" },
+        { kind: "mouse_middle_click", label: qsTr("鼠标中键单击"), param: "none" }
+    ]
     property var savedActions: []
     property string errorText: ""
     property bool keepError: false
@@ -53,8 +96,32 @@ SettingsDialog {
     signal closeConfigRequested()
     signal mouseMacroConfigRequested()
 
+    function normalizeCatalog(backendRows) {
+        const seen = {}
+        const merged = []
+        function add(row) {
+            const kind = String(row && row.kind || "")
+            if (!kind || seen[kind])
+                return
+            seen[kind] = true
+            merged.push({
+                kind: kind,
+                label: String(row.label || kind),
+                param: String(row.param || "none")
+            })
+        }
+        // 聚焦输入框放最前面：任何单一动作都能在组合动作里调用，
+        // 即使碰到旧后端目录也不会把它藏到最后。
+        add(root.fallbackCatalog[0])
+        for (let i = 0; i < backendRows.length; ++i)
+            add(backendRows[i])
+        for (let i = 1; i < root.fallbackCatalog.length; ++i)
+            add(root.fallbackCatalog[i])
+        return merged
+    }
+
     Component.onCompleted: {
-        catalog = SettingsController.compositeStepCatalog()
+        catalog = normalizeCatalog(SettingsController.compositeStepCatalog())
         savedActions = SettingsController.savedCompositeActions()
     }
 
@@ -93,6 +160,7 @@ SettingsDialog {
                     switchName: String(item.label || ""),
                     switchHint: String(item.switch_hint || ""),
                     closeMode: String(item.close_mode || ""),
+                    uri: String(item.uri || ""),
                     hotkey: Array.isArray(item.keys) ? item.keys.join("+") : "",
                     // 聚焦输入框的完整配置（方式与学习数据）原样带走。
                     focusPayload: JSON.stringify({
@@ -112,7 +180,17 @@ SettingsDialog {
         const storedName = SettingsController.compositeNameForText(String(text || ""))
         actionName = storedName || firstMouseName
         nameEdited = false
+        loadedFromSaved = steps.length > 0
+        editingStarted = false
         addCombo.currentIndex = 0
+        // 底部选择器跟随当前载入的动作；新建时不保留上一次的选择。
+        footerSavedCombo.currentIndex = -1
+        for (let i = 0; i < root.savedActions.length; ++i) {
+            if (String(root.savedActions[i].text || "") === String(text || "")) {
+                footerSavedCombo.currentIndex = i
+                break
+            }
+        }
         open()
     }
 
@@ -122,6 +200,7 @@ SettingsDialog {
         const entry = entryFor(kind)
         if (!entry)
             return
+        editingStarted = true
         const next = steps.slice()
         next.push({
             kind: String(entry.kind),
@@ -131,6 +210,7 @@ SettingsDialog {
             switchName: "",
             switchHint: "",
             closeMode: "",
+            uri: "",
             hotkey: "",
             focusPayload: '{"mode":"auto"}',
             mouseText: ""
@@ -140,6 +220,9 @@ SettingsDialog {
     }
 
     function removeStep(index) {
+        if (index < 0 || index >= steps.length)
+            return
+        editingStarted = true
         const next = steps.slice()
         next.splice(index, 1)
         steps = next
@@ -150,6 +233,7 @@ SettingsDialog {
         const target = index + delta
         if (index < 0 || target < 0 || target >= steps.length)
             return
+        editingStarted = true
         const next = steps.slice()
         const moved = next.splice(index, 1)[0]
         next.splice(target, 0, moved)
@@ -171,6 +255,7 @@ SettingsDialog {
     function updateField(index, key, value) {
         if (index < 0 || index >= steps.length)
             return
+        editingStarted = true
         steps[index][key] = value
         errorText = ""
     }
@@ -214,6 +299,7 @@ SettingsDialog {
         pendingFocusIndex = -1
         if (index < 0 || index >= steps.length)
             return
+        editingStarted = true
         steps[index].focusPayload = String(payloadJson || '{"mode":"auto"}')
         steps = steps.slice()
         errorText = ""
@@ -237,6 +323,7 @@ SettingsDialog {
         pendingAppIndex = -1
         if (index < 0 || index >= steps.length)
             return
+        editingStarted = true
         steps[index].target = String(target || "")
         steps = steps.slice()
         errorText = ""
@@ -267,6 +354,7 @@ SettingsDialog {
         pendingSwitchIndex = -1
         if (index < 0 || index >= steps.length)
             return
+        editingStarted = true
         steps[index].target = String(target || "")
         steps[index].switchName = String(name || "")
         steps[index].switchHint = String(hint || "")
@@ -299,6 +387,7 @@ SettingsDialog {
         pendingCloseIndex = -1
         if (index < 0 || index >= steps.length)
             return
+        editingStarted = true
         steps[index].closeMode = String(mode || "")
         steps[index].target = String(target === undefined ? "" : target || "")
         steps = steps.slice()
@@ -330,6 +419,7 @@ SettingsDialog {
         pendingMouseMacroIndex = -1
         if (index < 0 || index >= steps.length)
             return
+        editingStarted = true
         steps[index].mouseText = String(text || "")
         steps = steps.slice()
         errorText = ""
@@ -436,6 +526,13 @@ SettingsDialog {
                     }
                     item.target = target
                 }
+            } else if (step.param === "uri") {
+                const uri = String(step.uri || "").trim()
+                if (uri.length === 0) {
+                    errorText = qsTr("第 %1 步还没填 Quicker 动作地址").arg(i + 1)
+                    return false
+                }
+                item.uri = uri
             } else if (step.param === "hotkey") {
                 const tokens = String(step.hotkey || "").split("+")
                     .map(function(token) { return token.trim().toLowerCase() })
@@ -485,6 +582,91 @@ SettingsDialog {
         }
     }
 
+    // 底部红框位置：常驻“选择已保存的动作”，选择后把动作载入上方编辑区。
+    footer: Item {
+        implicitHeight: Math.max(
+            36, footerRow.implicitHeight + root.tokens.dialogFooterGap
+                + root.bottomPadding)
+        RowLayout {
+            id: footerRow
+            anchors.fill: parent
+            anchors.leftMargin: root.leftPadding
+            anchors.rightMargin: root.rightPadding
+            anchors.topMargin: root.tokens.dialogFooterGap
+            anchors.bottomMargin: root.bottomPadding
+            spacing: root.tokens.spacingSmall
+
+            UiLabel {
+                objectName: "compositeSavedLabel"
+                tokens: root.tokens
+                kind: bodyKind
+                Layout.preferredWidth: 128
+                Layout.alignment: Qt.AlignVCenter
+                text: qsTr("选择已保存的动作")
+                elide: Text.ElideNone
+                verticalAlignment: Text.AlignVCenter
+            }
+
+            ComboBox {
+                id: footerSavedCombo
+                objectName: "compositeSavedActionCombo"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 34
+                enabled: root.savedActions.length > 0
+                model: root.savedActions
+                textRole: "name"
+                currentIndex: -1
+                contentItem: Text {
+                    text: footerSavedCombo.currentIndex >= 0
+                        ? footerSavedCombo.currentText : qsTr("未选择")
+                    color: footerSavedCombo.currentIndex >= 0
+                        ? root.tokens.textPrimary : root.tokens.textSecondary
+                    font.family: root.tokens.fontFamily
+                    font.pixelSize: root.tokens.fontSizeControl
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                }
+                background: Rectangle {
+                    radius: root.tokens.cornerRadiusControl
+                    color: root.tokens.fieldBackground
+                    border.width: root.tokens.hairlineWidth
+                    border.color: footerSavedCombo.activeFocus
+                        ? root.tokens.accent : root.tokens.border
+                }
+                onActivated: function(index) {
+                    const item = root.savedActions[index]
+                    if (item && item.text)
+                        root.openFor(item.text)
+                }
+            }
+
+            DialogButtonBox {
+                id: footerButtons
+                objectName: "compositeFooterButtons"
+                standardButtons: root.standardButtons
+                alignment: Qt.AlignRight
+                spacing: root.tokens.spacingSmall
+                background: Item {}
+                // 自定义 footer 不会自动接到 Dialog 的 accept/reject：
+                // 必须显式转发，否则点“取消”关不掉弹窗。
+                onAccepted: root.accept()
+                onRejected: root.reject()
+                function translateButtons() {
+                    const ok = standardButton(Dialog.Ok)
+                    const cancel = standardButton(Dialog.Cancel)
+                    if (ok) ok.text = qsTr("确定")
+                    if (cancel) cancel.text = qsTr("取消")
+                }
+                Component.onCompleted: translateButtons()
+                onStandardButtonsChanged: Qt.callLater(translateButtons)
+                delegate: CompactButton {
+                    tokens: root.tokens
+                    compactMinimumWidth: root.tokens.buttonWidth4Chars
+                }
+            }
+        }
+    }
+
     contentItem: ColumnLayout {
         spacing: root.tokens.spacingLarge
 
@@ -496,40 +678,71 @@ SettingsDialog {
             text: qsTr("可以添加多个动作，拖动每行右侧的把手调整顺序。启动应用后会自动留出窗口打开的时间。")
         }
 
-        RowLayout {
+        // 载入已保存动作后，上方只保留状态提示；真正的“选择已保存的动作”
+        // 常驻在底部红框位置，避免两处都能选造成混淆。
+        Rectangle {
             Layout.fillWidth: true
-            spacing: 6
-            UiLabel {
-                tokens: root.tokens
-                kind: bodyKind
-                text: qsTr("已保存")
-            }
-            ComboBox {
-                objectName: "compositeSavedActionCombo"
-                Layout.fillWidth: true
-                model: root.savedActions
-                textRole: "name"
-                currentIndex: -1
-                onActivated: function(index) {
-                    const item = root.savedActions[index]
-                    if (item && item.text)
-                        root.openFor(item.text)
+            visible: root.loadedFromSaved && !root.editingStarted
+            implicitHeight: savedStatusRow.implicitHeight + 16
+            radius: root.tokens ? root.tokens.cornerRadiusCard : 8
+            color: root.tokens ? root.tokens.surfaceMuted : "#f5f5f5"
+            border.width: 1
+            border.color: root.tokens ? root.tokens.border : "#cccccc"
+            RowLayout {
+                id: savedStatusRow
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 6
+                UiLabel {
+                    objectName: "compositeSavedHeader"
+                    tokens: root.tokens
+                    kind: noteKind
+                    Layout.fillWidth: true
+                    font.pixelSize: root.tokens
+                        ? root.tokens.fontSizeSmall : 11
+                    color: root.tokens ? root.tokens.textSecondary : "#666666"
+                    text: qsTr("已载入已保存的动作「%1」，可修改后确定或直接确定。").arg(
+                        String(root.actionName || "").length > 0
+                            ? root.actionName : qsTr("未命名"))
+                    wrapMode: Text.WordWrap
                 }
             }
         }
 
-        RowLayout {
+        // 新建/编辑区是主操作：用强调色边框和标题与上面的次要入口分开。
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: editorColumn.implicitHeight + 20
+            radius: root.tokens ? root.tokens.cornerRadiusCard : 8
+            color: root.tokens ? root.tokens.accentSoft : "#eef3ff"
+            border.width: 1
+            border.color: root.tokens ? root.tokens.accent : "#5b8cff"
+            ColumnLayout {
+                id: editorColumn
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 8
+                UiLabel {
+                    objectName: "compositeEditorHeader"
+                    tokens: root.tokens
+                    kind: sectionTitleKind
+                    Layout.fillWidth: true
+                    text: root.loadedFromSaved
+                        ? qsTr("编辑已保存的组合动作")
+                        : qsTr("创建新的组合动作")
+                }
+                RowLayout {
             Layout.fillWidth: true
             spacing: 6
             UiLabel {
                 tokens: root.tokens
                 kind: bodyKind
-                text: qsTr("备注")
+                text: qsTr("名称 / 备注")
             }
             TextField {
                 objectName: "compositeNameField"
                 Layout.fillWidth: true
-                placeholderText: qsTr("可选，最多 12 个字符；含鼠标路径时默认取路径名称")
+                placeholderText: qsTr("必填，最多 12 个字符；新建动作在这里命名")
                 maximumLength: 12
                 text: root.actionName
                 font.family: root.tokens ? root.tokens.fontFamily : "Microsoft YaHei UI"
@@ -537,6 +750,7 @@ SettingsDialog {
                 onTextEdited: {
                     root.actionName = text
                     root.nameEdited = true
+                    root.editingStarted = true
                 }
                 background: Rectangle {
                     radius: root.tokens ? root.tokens.cornerRadiusControl : 4
@@ -707,6 +921,19 @@ SettingsDialog {
                                         text: root.closeValue(
                                             stepRow.modelData.closeMode,
                                             stepRow.modelData.target)
+                                    }
+                                    // Quicker 动作：填引擎接受的 quicker:runaction: 地址。
+                                    CompactTextField {
+                                        visible: stepRow.modelData.param === "uri"
+                                        Layout.fillWidth: true
+                                        tokens: root.tokens
+                                        maximumLength: 2048
+                                        placeholderText: qsTr("quicker:runaction:动作ID或名称")
+                                        Component.onCompleted: {
+                                            text = String(stepRow.modelData.uri || "")
+                                        }
+                                        onTextEdited: root.updateField(
+                                            stepRow.index, "uri", text)
                                     }
                                     // 快捷键：仍然手填（例如 ctrl+shift+a）。
                                     CompactTextField {
@@ -918,6 +1145,8 @@ SettingsDialog {
                 kind: noteKind
                 text: root.steps.length + " / " + root.maxSteps
             }
+                }
+        }
         }
 
         UiLabel {
