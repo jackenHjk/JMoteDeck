@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import hashlib
+import logging
 import queue
 import re
 import threading
@@ -12,9 +13,14 @@ from . import raw_input_windows, remote_selection
 from .chromecast_pipe_windows import PipeError
 from .chromecast_voice import GET_CAPABILITIES
 
+_LOGGER = logging.getLogger("motedeck")
+_EXPECTED_NAMES = frozenset({"chromecast remote", "google tv remote"})
+
 # Observed model/revision contract, NOT a default for arbitrary Chromecast
 # firmware. Both PnP identity and the live nonce proof must succeed each run.
 _VERIFIED_INPUT_HANDLES = {(0x18D1, 0x9450, 0x0110): 0x29}
+# G9N9N 等第三方固件会以 18D1:9451 枚举，按键仍走同一套 HID 接收链路。
+_GOOGLE_PNP_IDS = {(0x18D1, 0x9450), (0x18D1, 0x9451)}
 # The same verified firmware exposes declaration handles through WinRT, while
 # ATT notifications carry VALUE handles. These are not interchangeable. Never
 # guess "+1" for an unknown layout; open() has already enforced the PnP revision.
@@ -25,7 +31,7 @@ _PNP = re.compile(r"(?:dev_vid&[0-9a-f]{2}|vid_)([0-9a-f]{4})(?:_pid&|&pid_)([0-
 
 def supported_path(path):
     match = _PNP.search(path)
-    return bool(match and tuple(int(part, 16) for part in match.groups()[:2]) == (0x18D1, 0x9450))
+    return bool(match and tuple(int(part, 16) for part in match.groups()[:2]) in _GOOGLE_PNP_IDS)
 
 
 def input_handle(entity, *, enumerate_paths=None, resolve=None):
@@ -49,6 +55,54 @@ def input_handle(entity, *, enumerate_paths=None, resolve=None):
     if len(matches) != 1 or not matches <= _VERIFIED_INPUT_HANDLES.keys():
         raise PipeError("unsupported_layout")
     return _VERIFIED_INPUT_HANDLES[matches.pop()]
+
+
+def _matching_records(infos, entity):
+    """Collect every AEP of the selected ContainerId.
+
+    Some drivers expose one physical remote as several AEP records; they all
+    hash to the same entity, so the record count must not be read as the
+    device count.
+    """
+    records = []
+    seen = set()
+    for info in infos:
+        try:
+            if remote_selection.candidate_key(info) != entity:
+                continue
+        except remote_selection.SelectionError:
+            continue
+        ident = str(info.id)
+        if ident not in seen:
+            seen.add(ident)
+            records.append((ident, info))
+    return records
+
+
+def _candidate_records(records):
+    """Prefer BLE records (voice GATT lives there) and drop other-named ones.
+
+    A derived record can carry an unrelated driver name; skip it instead of
+    rejecting the whole physical device, but still fail when every record has
+    a wrong non-empty name.
+    """
+    ble = [item for item in records if item[0].lower().startswith("bluetoothle#")]
+    return [(ident, info) for ident, info in (ble or records)
+            if (info.name or "").strip().casefold() in ("", *_EXPECTED_NAMES)]
+
+
+async def _open_first(records, open_device):
+    """Open candidates in order and keep the first device that really matches."""
+    for ident, info in records:
+        try:
+            device = await open_device(info.id)
+        except OSError:
+            device = None
+        if device is not None and device.device_id.strip().casefold() == ident.strip().casefold():
+            return ident, device
+        if device is not None:
+            device.close()
+    return None, None
 
 
 class SelectedDevice:
@@ -120,6 +174,34 @@ class SelectedDevice:
                 continue
         return keys
 
+    @staticmethod
+    def _matching_bound_container_values(info, entity) -> set:
+        """Raw ContainerIds on one device whose digest matches ``entity``.
+
+        Upstream 0.4.5 allows several AEP records of one physical remote. The
+        local fail-closed rule still rejects two *different* physical devices
+        that both resolve to the saved key, so keep the raw values in addition
+        to their digests.
+        """
+        properties = getattr(info, "properties", {}) or {}
+        values = set()
+        for name in ("System.Devices.ContainerId", "System.Devices.Aep.ContainerId"):
+            value = properties.get(name)
+            if value is None:
+                continue
+            if not isinstance(value, (uuid.UUID, str)):
+                try:
+                    from winrt.system import unbox_guid
+                    value = unbox_guid(value)
+                except (ImportError, OSError, TypeError, ValueError):
+                    continue
+            try:
+                if remote_selection.container_key(value) == entity:
+                    values.add(str(value))
+            except (remote_selection.SelectionError, OSError, TypeError, ValueError):
+                continue
+        return values
+
     async def open(self, *, require_input=True):
         from winrt.windows.devices.bluetooth import BluetoothAdapter, BluetoothLEDevice
         from winrt.windows.devices.enumeration import DeviceInformation
@@ -153,34 +235,45 @@ class SelectedDevice:
         # 与 PnP ContainerId 不一致；保存的 key 仍与 PnP 一致。这里从设备自身
         # 的两个 ContainerId 属性取摘要，任一命中保存 key 才算同一台设备；
         # 名称只做型号复核，绝不作为身份依据，避免两台同型号设备串线。
-        # 2026-12-04 上游 0.4.4：同一只双模遥控器会同时枚举经典蓝牙和 BLE 两条
-        # 记录并共享身份；按设备 id 去重后优先保留 BLE（语音 GATT 只在 BLE 上）。
-        selected = {}
+        # 2026-12-05：上游 0.4.5 起允许同一物理遥控的多条 BLE 记录；在上游
+        # candidate_key 结果之上补齐 AEP/PnP 两个身份路径，并按 WinRT id 去重。
+        records = _matching_records(infos, self.entity)
+        seen = {ident for ident, _ in records}
         for info in infos:
-            if self.entity in self._device_bound_keys(info):
-                selected.setdefault(str(info.id), info)
-        if not selected:
-            raise PipeError("device_not_found")
-        if len(selected) != 1:
-            ble_only = {key: item for key, item in selected.items()
-                        if key.lower().startswith("bluetoothle#")}
-            if len(ble_only) != 1:
+            if self.entity not in self._device_bound_keys(info):
+                continue
+            ident = str(info.id)
+            if ident not in seen:
+                seen.add(ident)
+                records.append((ident, info))
+        # 本地 fail-closed：同一 ContainerId 的多条记录可以逐条尝试（上游
+        # 0.4.5），但两台不同设备都命中保存 key 时必须明确报 device_ambiguous。
+        matched_containers = {}
+        for info in infos:
+            values = self._matching_bound_container_values(info, self.entity)
+            if values:
+                matched_containers[str(info.id)] = values
+        if len(matched_containers) > 1:
+            distinct_containers = set().union(*matched_containers.values())
+            if len(distinct_containers) > 1:
                 raise PipeError("device_ambiguous")
-            selected = ble_only
-        info = next(iter(selected.values()))
-        name = (info.name or "").strip().casefold()
-        # Win10 上休眠的 BLE 设备经常读不到名字；身份已由 ContainerId 唯一确认，
-        # 名字为空不再判失败，只有明确是别的名字才拒绝。
-        if name and name != "chromecast remote":
+        if not records:
+            raise PipeError("device_not_found")
+        ble_count = sum(1 for ident, _ in records if ident.lower().startswith("bluetoothle#"))
+        # 日志只记条数，不记设备 id（里面含蓝牙地址）。
+        _LOGGER.info("Chromecast device records: matched=%d ble=%d", len(records), ble_count)
+        # 双模遥控器会被 Windows 同时枚举成经典蓝牙和 BLE 记录，部分驱动还会
+        # 把同一台设备的 BLE 拆成多条；身份已由 ContainerId 唯一确认，逐条尝试打开即可。
+        candidates = _candidate_records(records)
+        if not candidates:
             raise PipeError("source_unconfirmed")
         if require_input:
             self.attribute = await self._resolve_input()
-        self.device = await BluetoothLEDevice.from_id_async(info.id)
-        if self.device is None:
+        ident, device = await _open_first(candidates, BluetoothLEDevice.from_id_async)
+        if device is None:
             raise PipeError("device_open_failed")
-        if self.device.device_id.strip().casefold() != str(info.id).strip().casefold():
-            raise PipeError("device_open_failed")
-        self.device_id = str(info.id)
+        self.device = device
+        self.device_id = ident
         if self.changed.is_set():
             raise PipeError("radio_ambiguous")
 
@@ -376,7 +469,7 @@ class SelectedDevice:
                 or self.voice_device.connection_status != BluetoothConnectionStatus.CONNECTED
                 or not isinstance(command, bytes)
                 or not (command == GET_CAPABILITIES or (len(command) == 2
-                    and command[0] in (12, 13, 14) and command[1] <= 128
+                    and command[0] in (12, 13, 14)
                     and (command[0] != 12 or command[1] == 0)))):
             raise PipeError("invalid_voice_command")
         writer = DataWriter()

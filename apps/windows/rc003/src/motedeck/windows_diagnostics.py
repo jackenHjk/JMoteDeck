@@ -1776,25 +1776,33 @@ def preflight_output_endpoint_isolated(
             timeout=timeout,
         )
     except OutputEndpointPreflightCancelledError as exc:
-        if event.is_set():
-            raise audio_output.AudioOutputUnavailableError(
-                "output endpoint preflight was cancelled"
-            ) from exc
-        raise audio_output.AudioOutputUnavailableError(
-            "output endpoint preflight timed out"
-        ) from exc
+        reason = "cancelled" if event.is_set() else "timeout"
+        message = (
+            "output endpoint preflight was cancelled"
+            if reason == "cancelled"
+            else "output endpoint preflight timed out"
+        )
+        error = audio_output.AudioOutputUnavailableError(message)
+        setattr(error, "reason", reason)
+        raise error from exc
     except OutputEndpointPreflightShutdownUnconfirmedError as exc:
-        raise audio_output.AudioOutputUnavailableError(
+        error = audio_output.AudioOutputUnavailableError(
             "output endpoint preflight process did not stop"
-        ) from exc
+        )
+        setattr(error, "reason", "timeout")
+        raise error from exc
     except Exception as exc:  # noqa: BLE001 - sanitize the process boundary
-        raise audio_output.AudioOutputUnavailableError(
+        error = audio_output.AudioOutputUnavailableError(
             "output endpoint preflight failed"
-        ) from exc
+        )
+        setattr(error, "reason", "probe_failed")
+        raise error from exc
     if result is not True:
-        raise audio_output.AudioOutputUnavailableError(
+        error = audio_output.AudioOutputUnavailableError(
             "output endpoint is unavailable"
         )
+        setattr(error, "reason", "busy_or_unavailable")
+        raise error
 
 
 # -- Output endpoint resolution (voice bridge) ------------------------------

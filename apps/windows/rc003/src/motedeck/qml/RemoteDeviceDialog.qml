@@ -8,7 +8,9 @@ SettingsDialog {
     objectName: "remoteDeviceDialog"
     title: qsTr("选择设备")
     titleNote: qsTr("当前使用：") + SettingsController.activeRemoteLabel
-    dismissalEnabled: !SettingsController.remoteSelectionBusy
+    // 后台读取/切换可能长时间不返回；关闭按钮与 Esc 必须始终可用，
+    // 否则用户会被困在此弹窗里，连重试或关闭窗口都做不到。
+    dismissalEnabled: true
     closeButtonObjectName: "closeRemoteDialogButton"
     preferredWidth: 520
     readonly property var deviceRows: SettingsController.remoteDeviceChoices

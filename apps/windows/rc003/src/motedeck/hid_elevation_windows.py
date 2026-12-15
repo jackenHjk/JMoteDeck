@@ -82,11 +82,15 @@ HELPER_PROTOCOL_VERSION = 1
 # from a flat PNG to a generated multi-size .ico.
 # Generation 25 refreshes the digest after the Windows app directory moved
 # from rc003 to motedeck.
-# Generation 26/27 refresh the digest after shared config.py gained the
-# per-remote user recapture path.
-# Generation 28 refreshes the digest after the 0.4.27 application-switch,
-# Bluetooth identity and mouse-path changes altered the helper import closure.
-HELPER_GENERATION = 28
+# Generation 26 refreshes the digest after the Chromecast HID tap script
+# gained failure diagnostics and the GATT fallback.
+# Generation 27 refreshes the digest after the Google HID family match
+# started accepting 18D1:9451 remotes.
+# Generation 29 refreshes the digest after the 0.4.47 per-remote voice-key
+# changes altered the shared config module in the helper import closure.
+# Generation 30 refreshes the digest after merging upstream 0.4.7 fixes
+# (multi-record device selection, direct key codes, retry/voice stability).
+HELPER_GENERATION = 30
 TASK_CONTRACT_VERSION = 5
 MANIFEST_FILENAME = "helper-manifest.json"
 INJECTION_RESULT_FILENAME = "hid-injection-result.json"

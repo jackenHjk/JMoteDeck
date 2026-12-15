@@ -135,6 +135,21 @@ rpc.exports.sourcescenario = function (scenario, selected) {
     objects[1].add(0xc8).writePointer(ptr(0x123));
     ensure(deviceCopy(1, RIGHT, {handle: 0x123}).records.length === 0, "device identity was replaced by handle equality");
     ensure(deviceCopy(0, RIGHT).kernelCopy === NEUTRAL, "other object on same transport retired selected device");
+  } else if (scenario === "second_remote_reject_keeps_selected_binding") {
+    const first = deviceCopy(0, NEUTRAL);
+    const bound = first.records.find(r => r.kind === "copy_candidate");
+    handleControl({...bound, kind: "intercept_control", action: "bind_copy_handle"});
+    ensure(deviceCopy(0, RIGHT).kernelCopy === NEUTRAL, "selected source was not bound");
+    const stale = {handle: "0x124", epoch: ++copyHandleEpoch, neutral: false,
+      announced: false, source_kind: "exclusive", source_key: selected, prebound: false};
+    pendingCopyCandidate = stale;
+    handleControl({...stale, protocol: INTERCEPT_PROTOCOL,
+      kind: "intercept_control", action: "reject_copy_handle"});
+    ensure(pendingCopyCandidate === null && boundCopyHandle === "0x123" && interceptionReady,
+      "second remote's stale reject cleared the selected binding");
+    ensure(deviceCopy(0, RIGHT).kernelCopy === NEUTRAL, "selected remote stopped being intercepted");
+    const other = deviceCopy(1, RIGHT);
+    ensure(other.kernelCopy === RIGHT && other.records.length === 0, "second remote crossed into selected mapping");
   } else if (scenario === "first_selected_press") {
     const first = deviceCopy(0, MIC);
     const candidate = first.records.find(r => r.kind === "copy_candidate");
@@ -393,6 +408,7 @@ class DeviceSourceRuntimeTests(unittest.TestCase):
                          "unknown_source", "exclusive_fallback",
                          "unowned_hold_release_reaches_windows",
                          "known_other_beats_fallback",
+                         "second_remote_reject_keeps_selected_binding",
                          "rejected_fallback_recovers", "bound_source_lost",
                          "closed_reused_handle", "changed_selection_inflight", "missing_or_bad_selection"):
             with self.subTest(scenario=scenario):

@@ -299,10 +299,12 @@ class RepairGateTests(unittest.TestCase):
             # AQS-filtered overload in the locked winrt 3.2.1 projection.
             if selector == "paired":
                 self.assertIn("System.Devices.Aep.ContainerId", properties)
+                self.assertIn("System.Devices.ContainerId", properties)
                 return [Info()]
             if selector == "connected":
                 self.assertEqual(
-                    list(properties), ["System.Devices.Aep.ContainerId"])
+                    list(properties),
+                    ["System.Devices.Aep.ContainerId", "System.Devices.ContainerId"])
                 return []
             self.fail(f"unexpected selector: {selector!r}")
 
@@ -325,6 +327,48 @@ class RepairGateTests(unittest.TestCase):
             )
             observed = asyncio.run(monitor._read_paired_states())
         self.assertIs(observed[expected_key]["connected"], False)
+
+    def test_both_container_ids_mark_one_physical_remote_connected(self):
+        from types import SimpleNamespace
+        from motedeck import remote_selection
+
+        aep = "aabbccdd-1122-4334-8556-778899aabbcc"
+        pnp = "ddeeff00-1122-4334-8556-778899aabbcc"
+        aep_key = remote_selection.container_key(aep)
+        pnp_key = remote_selection.container_key(pnp)
+
+        class Info:
+            properties = {
+                "System.Devices.Aep.ContainerId": aep,
+                "System.Devices.ContainerId": pnp,
+                "System.Devices.Aep.IsConnected": True,
+            }
+
+        async def find_all(selector, properties):
+            self.assertIn("System.Devices.ContainerId", properties)
+            return [Info()]
+
+        winrt = SimpleNamespace(
+            bluetooth_le_device=SimpleNamespace(
+                get_device_selector_from_pairing_state=lambda _: "paired",
+                get_device_selector_from_connection_status=lambda _: "connected",
+            ),
+            bluetooth_connection_status=SimpleNamespace(CONNECTED=1),
+            device_information=SimpleNamespace(
+                find_all_async_aqs_filter_and_additional_properties=find_all,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = ble_connection_monitor.RemoteConnectionMonitor(
+                config_root=Path(directory),
+                watch_keys=[aep_key, pnp_key],
+                selected_key=pnp_key,
+                winrt=winrt,
+            )
+            observed = asyncio.run(monitor._read_paired_states())
+        # The saved key may be either digest; both describe the same remote.
+        self.assertIs(observed[pnp_key]["connected"], True)
+        self.assertIs(observed[aep_key]["connected"], True)
 
     def test_signal_strength_is_clamped_to_a_percentage(self):
         # Percentages from the status file pass through unchanged.
@@ -451,7 +495,7 @@ class WiringContractTests(unittest.TestCase):
         self.assertIn('"input_identity_unconfirmed", "unsupported_layout"', controller)
         self.assertIn('raw.startswith("chromecast_")', controller)
         self.assertIn("if host_unconfirmed:", controller)
-        self.assertIn("QTimer.singleShot(0, self.restartBridge)", controller)
+        self.assertIn("self._schedule_bridge_restart(automatic=", controller)
         self.assertIn("STAGES_AFTER_UNPAIR", controller)
         self.assertIn("if ok or removed or restart_after_noop:", controller)
         self.assertIn("battery_missing", controller)

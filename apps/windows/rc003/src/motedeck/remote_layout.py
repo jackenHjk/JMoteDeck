@@ -177,6 +177,12 @@ CHROMECAST_CONSUMER_USAGES = {
     "volume_up": 0x00E9, "volume_down": 0x00EA, "volume_mute": 0x00E2,
     "youtube": 0x0077, "netflix": 0x0078,
 }
+# Some receiver firmware sends the eight-byte report code directly as the
+# two-byte Consumer usage instead of the standard usage above (Home is 0x000A
+# rather than 0x0223). Keep both spellings; they describe the same button code.
+CHROMECAST_CONSUMER_USAGE_ALIASES = {
+    code: code for code in CHROMECAST_REPORT_CODES.values()
+}
 
 
 def button_order(profile: str = "xiaomi-rc003") -> Tuple[str, ...]:

@@ -8,7 +8,8 @@ import asyncio
 from collections import deque
 import time
 from . import config
-from .chromecast_voice import Recording, GET_CAPABILITIES, CAPABILITIES_TIMEOUT, TAP_MAX_SECONDS, supported_capabilities
+from .chromecast_voice import (Recording, GET_CAPABILITIES, CAPABILITIES_TIMEOUT,
+                              FALLBACK_CAPABILITIES, TAP_MAX_SECONDS, supported_capabilities)
 
 # 冷启动时遥控器可能还在睡，Windows 要先把它唤醒才能完成 GATT 服务发现；
 # 首次只等 5 秒就判死会让整个会话都用不了语音。失败后按下面的间隔换一个
@@ -21,12 +22,18 @@ _DETERMINISTIC_VOICE_FAILURES = frozenset({"unsupported_voice_capabilities"})
 
 
 class VoiceReceiver:
-    def __init__(self, device, send, *, detect_only=False, observation=None, direct_notifications=False):
+    def __init__(self, device, send, *, detect_only=False, observation=None, direct_notifications=False,
+                 first_attempt=0):
+        if type(first_attempt) is not int or first_attempt < 0:
+            raise ValueError("invalid_voice_attempt")
         self.device, self.send = device, send
         self.observation = observation
         settings = config.load_config(config.config_path())
         self.gate = Recording(settings.get("remote_recording_mode", "hold"),
                               settings.get("remote_recording_limit_seconds", 120))
+        # 桌面端 VoiceHost 只接受递增的 attempt；接收进程自愈重建本对象时
+        # 必须从上一轮的 attempt 接着编号，否则新会话全部被当成旧消息丢弃。
+        self.gate.attempt = first_attempt
         self.queue = deque()
         self.pending = None
         self.available = False
@@ -66,8 +73,10 @@ class VoiceReceiver:
             try:
                 await asyncio.wait_for(self._caps_event.wait(), CAPABILITIES_TIMEOUT)
             except TimeoutError:
-                self._stage("voice_caps_timeout")
-                raise
+                # 该固件不回 CAPS，但会直接按标准 v1.0 推流；继续走标准能力，
+                # 不要把语音判成不可用。
+                self.capabilities = FALLBACK_CAPABILITIES
+                self._stage("voice_caps_timeout_fallback")
             if not supported_capabilities(self.capabilities):
                 self._stage("voice_caps_unsupported")
                 raise ValueError("unsupported_voice_capabilities")
@@ -222,8 +231,7 @@ class VoiceReceiver:
         if self.detect_only:
             decision = "detect_ignored"
             if kind == "control" and not self.stopping:
-                if value == b"\x08" or (len(value) == 4 and value[:3] == b"\x04\x03\x02"
-                                        and 1 <= value[3] <= 128):
+                if value == b"\x08" or (len(value) == 4 and value[:3] == b"\x04\x03\x02"):
                     if not self.mic_down:
                         self.emit("mic", 0, "pressed", now)
                     self.mic_down = True
@@ -273,8 +281,7 @@ class VoiceReceiver:
         """
         if not value:
             return
-        if value == b"\x08" or (len(value) == 4 and value[:3] == b"\x04\x03\x02"
-                                and 1 <= value[3] <= 128):
+        if value == b"\x08" or (len(value) == 4 and value[:3] == b"\x04\x03\x02"):
             if self.tap_started is None:
                 self.tap_started = (now, self.gate.state in ("stopping", "blocked"))
             return

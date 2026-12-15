@@ -16,6 +16,8 @@ Item {
     property bool descriptionNeverElide: false
     property string stateText: ""
     property color stateColor: tokens.textSecondary
+    // 只读/离线条目标灰文字，保留控件可用；用于用户页未连接的遥控卡片。
+    property bool dimmed: false
     // 状态是否以 pill 展示（语音键行把状态写进说明里，不显示 pill）
     property bool statePillVisible: true
     readonly property bool stateOk: Qt.colorEqual(stateColor, tokens.successColor)
@@ -56,7 +58,7 @@ Item {
                 lineHeight: 18
                 lineHeightMode: Text.FixedHeight
                 verticalAlignment: Text.AlignVCenter
-                color: root.tokens.textPrimary
+                color: root.dimmed ? root.tokens.disabledText : root.tokens.textPrimary
                 elide: Text.ElideRight
                 HoverHandler { id: titleHover }
                 CompactToolTip {
@@ -80,7 +82,7 @@ Item {
                 lineHeight: 16
                 lineHeightMode: Text.FixedHeight
                 verticalAlignment: Text.AlignVCenter
-                color: root.tokens.textTertiary
+                color: root.dimmed ? root.tokens.disabledText : root.tokens.textTertiary
                 wrapMode: Text.NoWrap
                 elide: root.descriptionNeverElide ? Text.ElideNone : Text.ElideRight
                 HoverHandler { id: descriptionHover }

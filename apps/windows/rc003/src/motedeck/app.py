@@ -81,6 +81,7 @@ from . import (
     ble_transport_winrt,
     bridge_launcher,
     bridge_runtime_status,
+    bridge_stop_intent,
     bridge_tray_windows,
     button_combo,
     button_gesture,
@@ -373,6 +374,9 @@ class RC003App(
         # Element navigation taps itself, so repeats re-run the action instead
         # of injecting a sustained key-down.
         self._button_tap_hold_actions: Dict[object, key_mapping.ButtonAction] = {}
+        # 目标键已被原生输入按住时，后续 repeat 直接交给 Windows 原生重复，
+        # 不再每次重试并打印 ERROR（Issue #108）。
+        self._button_hold_repeat_suppressed: set[object] = set()
         self._button_hold_release_pending: set[str] = set()
         self._button_input_release_retry_timer: Optional[object] = None
         self._button_input_release_retry_token: Optional[object] = None
@@ -1537,6 +1541,13 @@ async def _run(
         loop.call_soon_threadsafe(run_task.cancel)
 
     def request_tray_exit() -> None:
+        # 2026-12-15: a tray Exit is an explicit user stop, not a crash.
+        # Persist that intent so the settings controller will not restore the
+        # bridge on the next maintenance tick (or after it is reopened).
+        try:
+            bridge_stop_intent.mark_stopped(app._config_root)
+        except Exception:
+            pass
         try:
             app._logger.info("bridge exit intent: reason=tray_or_legacy_control")
         except Exception:

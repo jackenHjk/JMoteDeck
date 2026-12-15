@@ -2,7 +2,8 @@
 
 The callback is private Windows code. A matching module hash or matching public
 PDB is required before attaching. An adapter address match is required before
-any report is delivered; this module never modifies the Windows report.
+any report is delivered. The only write is to clear a recognized button report
+after reading it, so Windows cannot also run its own action for that key.
 """
 from __future__ import annotations
 
@@ -38,10 +39,8 @@ _PDB_FAILURES = {}
 SYMBOL_REASONS = frozenset({"hid_symbol_unavailable", "hid_symbol_no_public_pdb"})
 _HID_SERVICE = "{00001812-0000-1000-8000-00805f9b34fb}"
 # A: eight-byte reports; B: two-byte Consumer usages from the same model family.
-_GOOGLE_HARDWARE = (
-    "dev_vid&0118d1_pid&9450_rev&0110",
-    "dev_vid&0218d1_pid&9450_rev&011b",
-)
+# G9N9N 一类第三方固件会以 18D1:9451 出现，HID 服务名仍沿用同一格式。
+_GOOGLE_HARDWARE = re.compile(r"dev_vid&[0-9a-f]{2}18d1_pid&945[01]_rev&[0-9a-f]{4}", re.I)
 _ADDRESS_SUFFIX = re.compile(r"_([0-9a-f]{12})$", re.I)
 _SYMBOL = "Microsoft::Bluetooth::Profiles::HidOverGatt::HogpGattAdapter::OnReportValueChanged"
 
@@ -63,7 +62,7 @@ def selected_host_and_address(entity: str) -> tuple[int, str]:
             for index in range(count):
                 name = winreg.EnumKey(root, index)
                 folded = name.casefold()
-                if not folded.startswith(_HID_SERVICE) or not any(hardware in folded for hardware in _GOOGLE_HARDWARE):
+                if not folded.startswith(_HID_SERVICE) or _GOOGLE_HARDWARE.search(folded) is None:
                     continue
                 address = _ADDRESS_SUFFIX.search(name)
                 if address is None:
@@ -313,6 +312,8 @@ _SCRIPT = r"""
 const expectedPath = __PATH__;
 const expectedAddress = __ADDRESS__;
 const consumerCodes = __CONSUMER_CODES__;
+const directCodes = __DIRECT_CODES__;
+const knownReportCodes = new Set(Object.values(consumerCodes));
 const module = Process.findModuleByName("microsoft.bluetooth.profiles.hidovergatt.dll");
 if (module === null || module.path.toLowerCase().replace(/\\/g, "/") !== expectedPath)
   throw new Error("module_mismatch");
@@ -320,6 +321,14 @@ const callback = module.base.add(__RVA__);
 const iid = Memory.alloc(16);
 iid.writeByteArray([0xef,0x0f,0x5a,0x90,0x53,0xbc,0xdf,0x11,0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda]);
 let addressSeen = false;
+function suppressNative(pointer, size) {
+  // Read first, then clear the selected-device report so Windows cannot also
+  // perform its own action (browser home/back, volume, power, etc.) for a key
+  // that MoteDeck now owns. Neutral reports carry no action and stay intact.
+  try {
+    pointer.writeByteArray(new Array(size).fill(0));
+  } catch (_) {}
+}
 function method(object, slot, result, args) {
   return new NativeFunction(object.readPointer().add(slot * Process.pointerSize).readPointer(), result, args);
 }
@@ -347,21 +356,40 @@ function report(buffer) {
     const sizeOut = Memory.alloc(4);
     if (method(buffer, 7, "int", ["pointer", "pointer"])(buffer, sizeOut) !== 0) return null;
     const size = sizeOut.readU32();
-    if (size !== 8 && size !== 2) return null;
+    if (size !== 8 && size !== 2 && size !== 3 && size !== 1) return null;
     const accessOut = Memory.alloc(Process.pointerSize);
     if (method(buffer, 0, "int", ["pointer", "pointer", "pointer"])(buffer, iid, accessOut) !== 0) return null;
     access = accessOut.readPointer();
     const bytesOut = Memory.alloc(Process.pointerSize);
     if (method(access, 3, "int", ["pointer", "pointer"])(access, bytesOut) !== 0) return null;
-    const bytes = new Uint8Array(bytesOut.readPointer().readByteArray(size));
-    if (size === 2) {
-      // GATT omits the 0x02 report ID added by the downstream Windows copy.
-      // Normalize only known Consumer usages from the selected adapter.
-      const usage = bytes[0] | (bytes[1] << 8);
-      const code = usage === 0 ? 0 : consumerCodes[usage];
-      if (code === undefined) return null;
-      return new Uint8Array([code, 0, 0, 0, 0, 0, 0, 0]);
+    const reportPointer = bytesOut.readPointer();
+    const bytes = new Uint8Array(reportPointer.readByteArray(size));
+    if (size === 1) {
+      // Some firmware sends the bare report code in a one-byte report. It is a
+      // real button report, not noise: normalize it instead of dropping it.
+      const code = bytes[0];
+      if (!knownReportCodes.has(code)) return null;
+      const normalized = new Uint8Array([code, 0, 0, 0, 0, 0, 0, 0]);
+      if (code !== 0) suppressNative(reportPointer, size);
+      return normalized;
     }
+    if (size === 3 && bytes[0] !== 0x02) return null;
+    if (size === 2 || size === 3) {
+      // GATT may omit or prepend the 0x02 report ID; both forms carry the same
+      // little-endian Consumer usage in the final two bytes.
+      const usage = bytes[size - 2] | (bytes[size - 1] << 8);
+      let code = usage === 0 ? 0 : consumerCodes[usage];
+      // Third-party firmware also reports ordinary buttons as 2-byte direct
+      // codes [code, 0x00]; those do not overlap any Consumer usage.
+      if (code === undefined && size === 2 && bytes[1] === 0 &&
+          directCodes.indexOf(bytes[0]) >= 0)
+        code = bytes[0];
+      if (code === undefined) return null;
+      const normalized = new Uint8Array([code, 0, 0, 0, 0, 0, 0, 0]);
+      if (code !== 0) suppressNative(reportPointer, size);
+      return normalized;
+    }
+    if (bytes[0] !== 0) suppressNative(reportPointer, size);
     return bytes;
   } finally {
     if (!access.isNull()) method(access, 2, "uint32", ["pointer"])(access);
@@ -412,13 +440,15 @@ class HidTap:
         pid, address = selected_host_and_address(self.entity)
         self.symbol = None
         rva = callback_rva(record=self._note_symbol)
+        usage_codes = {usage: remote_layout.CHROMECAST_REPORT_CODES[key]
+                       for key, usage in remote_layout.CHROMECAST_CONSUMER_USAGES.items()}
+        usage_codes.update(remote_layout.CHROMECAST_CONSUMER_USAGE_ALIASES)
         source = (_SCRIPT.replace("__PATH__", json.dumps(str(MODULE).lower().replace("\\", "/")))
                  .replace("__ADDRESS__", json.dumps(list(bytes.fromhex(address)[::-1])))
                  .replace("__RVA__", str(rva))
-                 .replace("__CONSUMER_CODES__", json.dumps({
-                     usage: remote_layout.CHROMECAST_REPORT_CODES[key]
-                     for key, usage in remote_layout.CHROMECAST_CONSUMER_USAGES.items()
-                 })))
+                 .replace("__CONSUMER_CODES__", json.dumps(usage_codes))
+                 .replace("__DIRECT_CODES__", json.dumps(
+                     sorted(set(usage_codes.values())))))
         self.pid, self.address = pid, address
         try:
             # Frida extracts ~52 MB of helpers here on every attach. Snapshot
@@ -489,7 +519,7 @@ def google_remote_present() -> bool:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\BTHLEDevice") as root:
             for index in range(winreg.QueryInfoKey(root)[0]):
                 name = winreg.EnumKey(root, index).casefold()
-                if name.startswith(_HID_SERVICE) and any(hardware in name for hardware in _GOOGLE_HARDWARE):
+                if name.startswith(_HID_SERVICE) and _GOOGLE_HARDWARE.search(name) is not None:
                     return True
     except (OSError, ValueError):
         return False

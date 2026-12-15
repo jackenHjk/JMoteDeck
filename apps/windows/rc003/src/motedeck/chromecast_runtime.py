@@ -109,11 +109,22 @@ class ChromecastRuntime:
                                       voice_key_physicalizer_state="not_used")
         self.services.publish_status(bridge_runtime_status.BridgeConnectionState.CONNECTING)
         self.voice_host = self.services.create_voice_host()
+        # 提前建好 WinUHid 宿主管道；服务 worker 已提权，会以子进程拉起宿主，
+        # 用户只需要确认服务这一次 UAC。
+        winuhid_generation = None
+        try:
+            from . import winuhid_host_windows
+
+            winuhid_host_windows.cancel_pending_host()
+            winuhid_generation = winuhid_host_windows.prepare_elevated_host()
+        except Exception:
+            winuhid_generation = None
         self.client = Client(self.services.selected_key(), mode="run", on_edge=self.on_edge,
                                   on_lost=self.cancel_input,
                                   on_voice=self.voice_host.enqueue,
                                   on_reopen=self.on_reopen,
-                                  trace_enabled=self.services.trace_enabled)
+                                  trace_enabled=self.services.trace_enabled,
+                                  winuhid_generation=winuhid_generation)
         self.voice_host.start(self.client)
         try:
             # Keyboard ownership is shared safety infrastructure, not the
@@ -149,6 +160,12 @@ class ChromecastRuntime:
             while not self.stopping.is_set():
                 await asyncio.sleep(.1)
         finally:
+            try:
+                from . import winuhid_host_windows
+
+                winuhid_host_windows.cancel_pending_host()
+            except Exception:
+                pass
             # Keep ownership on teardown failure; the desktop must not switch
             # entities over a receiver whose exit has not been confirmed.
             self.services.logger.info("Chromecast shutdown: stage=cancel_input state=begin")

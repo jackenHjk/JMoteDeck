@@ -20,19 +20,31 @@ HID_SERVICE = uuid.UUID("00001812-0000-1000-8000-00805f9b34fb")
 REPORT_CHARACTERISTIC = uuid.UUID("00002a4d-0000-1000-8000-00805f9b34fb")
 _CONSUMER_CODES = {usage: remote_layout.CHROMECAST_REPORT_CODES[key]
                    for key, usage in remote_layout.CHROMECAST_CONSUMER_USAGES.items()}
+_CONSUMER_CODES.update(remote_layout.CHROMECAST_CONSUMER_USAGE_ALIASES)
 _BUTTON_CODES = frozenset(remote_layout.CHROMECAST_REPORT_CODES.values())
 
 
 def decode_report(value: bytes):
     """GATT 报文 -> 与驱动回调一致的八字节报告；无法识别时返回 None。"""
-    if len(value) == 3 and value[0] == 0x02:
-        # 少数系统会在消费类报文前补上报告 ID，去掉后再解析。
+    if len(value) == 3 and value[0] in (0x01, 0x02):
+        # 少数系统会在报文前补上报告 ID（消费类是 0x02，普通按键是 0x01），
+        # 去掉后再解析。
         value = value[1:]
+    if len(value) == 1:
+        # 712664 的部分按键只发一个字节的报告码。
+        code = value[0]
+        if code == 0 or code in _BUTTON_CODES:
+            return bytes([code]) + bytes(7)
+        return None
     if len(value) == 2:
         usage = value[0] | (value[1] << 8)
         if usage == 0:
             return bytes(8)
         code = _CONSUMER_CODES.get(usage)
+        if code is None and value[1] == 0 and value[0] in _BUTTON_CODES:
+            # 第三方固件把普通按键报成 2 字节直接键码 [code, 0x00]，与消费类
+            # usage（>= 0x41）没有数值重叠。
+            code = value[0]
         if code is None:
             return None
         return bytes([code]) + bytes(7)

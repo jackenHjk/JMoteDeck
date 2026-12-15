@@ -117,6 +117,9 @@ FAKE_CONNECTION_GRACE_SECONDS = 3.0
 # 这样遥控器再次靠近才能自动拉起服务，不必等用户点「启动服务」。
 _IDLE_REMOTE_POLL_SECONDS = 2.0
 _AUTO_START_COOLDOWN_SECONDS = 20.0
+# 多只同型号遥控同时在场时，OS 的 connected 布尔可能在两只之间抖动。自动
+# 切换用户会停服务、改配置、重启服务，必须留冷却窗，不能每次抖动都切换。
+_AUTO_SWITCH_USER_COOLDOWN_SECONDS = 30.0
 # 常驻广播监听：广播本身是「新的一次到场」的硬证据，不受 20 秒自动启动
 # 节流/重启预算限制；两段安静期之间的广播才算新事件，连着发几十秒只处理一次。
 _ADVERTISEMENT_ACTION_COOLDOWN_SECONDS = 5.0
@@ -411,6 +414,7 @@ class SettingsController(QObject):
         # Live link state published by the bridge's passive monitor.
         self._remote_connection_states = {}
         self._remote_connection_states_signature = None
+        self._auto_switch_last_at = 0.0
         # While the bridge is stopped its passive monitor disappears with it.
         # The settings window keeps an equivalent read-only observer so a
         # returning remote can auto-start the service without a manual click.
@@ -446,8 +450,16 @@ class SettingsController(QObject):
         # only an explicit user stop disarms it. A crash, a one-off launch
         # failure or hours without an advertisement must not strand the UI in
         # "待启动服务" until somebody clicks the button.
-        self._bridge_desired_running = bool(
-            self._launch_bridge_on_app_start or self._start_bridge_requested
+        # 2026-12-15: a manual stop from the Settings page or the bridge tray
+        # is durable and outranks the "launch on start" preference. Only an
+        # explicit Start click clears it.
+        from . import bridge_stop_intent
+
+        self._bridge_user_stopped = bridge_stop_intent.is_stopped(
+            self._config_root)
+        self._bridge_desired_running = (
+            not self._bridge_user_stopped
+            and bool(self._launch_bridge_on_app_start or self._start_bridge_requested)
         )
         self._auto_restore_last_at = 0.0
         self._diagnostic_trace_enabled = bool(
@@ -864,6 +876,11 @@ class SettingsController(QObject):
     def shutdownBackgroundTasks(self) -> bool:
         """Stop accepting background results and bounded-wait for workers."""
 
+        # The settings window owns a passive WinRT poller while the service is
+        # stopped. Joining only the registered background threads left it
+        # inside a native DeviceInformation call during interpreter teardown,
+        # which produced intermittent 0xC0000005 crashes on exit.
+        self._stop_idle_remote_monitor()
         self.stopMicrophoneLevelMonitor()
         self._vokie_bridge.stop()
         with self._background_threads_lock:
@@ -1350,24 +1367,41 @@ class SettingsController(QObject):
 
     @Property("QVariantList", notify=remoteSelectionChanged)
     def remoteUserProfiles(self) -> list:
-        """One user slot per paired remote, each with its own saved settings."""
+        """One user slot per saved remote; offline ones stay visible at the end.
+
+        The paired-device scan only reports remotes that are currently
+        reachable. Hiding every slot absent from that scan made saved users
+        disappear from the Users page whenever their remote was switched off.
+        Keep them with their saved profile, mark them as disconnected, and let
+        the UI grey them out and sort them after the reachable users.
+        """
 
         from . import remote_selection
         selection = self._remote_selection()
         names = self._config.get("remote_users") or {}
         if not isinstance(names, dict):
             names = {}
+        choices = {row["key"]: row for row in self.remoteDeviceChoices}
+        saved = {row["key"]: row.get("profile", "")
+                 for row in selection["devices"]}
+        peers = set(choices) | set(saved)
         rows = []
-        for row in self.remoteDeviceChoices:
-            key = row["key"]
+        for key in peers:
+            choice = choices.get(key)
+            profile = choice["profile"] if choice else saved.get(key, "")
+            connected = bool(choice and choice["canUse"])
             rows.append(dict(
                 key=key,
-                label=row["label"],
+                label=(choice["label"] if choice else
+                       remote_selection.label(key, profile, peers)
+                       + "（本次未找到）"),
                 name=str(names.get(key, "")),
-                isActive=bool(row["isActive"]),
-                canUse=bool(row["canUse"]),
-                profile=row["profile"],
+                isActive=key == selection["active"],
+                canUse=connected,
+                connected=connected,
+                profile=profile,
             ))
+        rows.sort(key=lambda row: (not row["connected"], not row["isActive"]))
         return rows
 
     @Property(str, notify=remoteSelectionChanged)
@@ -1423,6 +1457,13 @@ class SettingsController(QObject):
             return False
         self._config = saved_config
         self._bindings = saved_bindings
+        try:
+            self._config = config.save_voice_key_records(
+                config.config_path(self._config_root), key,
+                config.voice_key_configs(self._config))
+        except (OSError, ValueError) as exc:
+            self._remote_feedback(f"语音配置保存失败：{exc}")
+            return False
         if key == self.activeRemoteKey:
             self._load_bindings_into_model()
         self.remoteSelectionChanged.emit()
@@ -1496,6 +1537,13 @@ class SettingsController(QObject):
             if not self._persist_voice_config_fields(
                     {"voice_key_configs": document["voice_keys"]}):
                 raise ValueError("语音键列表未能保存，请重试。")
+        elif document["voice_keys"]:
+            try:
+                self._config = config.save_voice_key_records(
+                    config.config_path(self._config_root), target_key,
+                    document["voice_keys"])
+            except (OSError, ValueError) as exc:
+                raise ValueError("语音键列表未能保存，请重试。") from exc
         if target_key == self.activeRemoteKey:
             self._load_bindings_into_model()
         self.remoteSelectionChanged.emit()
@@ -1638,6 +1686,8 @@ class SettingsController(QObject):
         except (OSError, ValueError):
             self._remote_feedback("自动切换用户配置保存失败。")
             return
+        if value:
+            self._auto_switch_last_at = time.time()
         self.remoteSelectionChanged.emit()
 
     @Property(str, notify=bluetoothStateChanged)
@@ -1757,7 +1807,7 @@ class SettingsController(QObject):
             "没有找到已配对且支持的遥控器，请先在 Windows 蓝牙设置中配对。"))
         if self._remote_repair_restart_pending:
             self._remote_repair_restart_pending = False
-            QTimer.singleShot(0, self.restartBridge)
+            self._schedule_bridge_restart(automatic=False)
 
     @Slot(str)
     def repairRemotePairing(self, key: str) -> None:
@@ -1876,7 +1926,12 @@ class SettingsController(QObject):
         # way and each one started a 15-minute cooldown, which is why the
         # automatic path never ran. Only a real change may re-baseline.
         pairing_changed = ok or removed
-        battery_missing = self._remote_battery_level is None
+        # 2026-12-15: only report "battery missing" when a remote is actually
+        # on the link. With no remote connected, ``None`` is the normal idle
+        # reading; treating it as a fault was what drove the endless restart
+        # loop after a no_advertisement repair.
+        remote_online = self._remote_currently_online()
+        battery_missing = self._remote_battery_level is None and remote_online
         if isinstance(new_key, str) and new_key:
             # Windows 重新配对后换了 AEP ContainerId；保存的 key 仍与 PnP
             # ContainerId 一致，接收侧按设备自身的 PnP ContainerId 复核。
@@ -1885,10 +1940,16 @@ class SettingsController(QObject):
             self._log_pairing_repair(
                 "aep_container_id_changed", new_key[:12])
         self._auto_repair_in_flight = False
-        # 无论成功、失败还是没扫到广播，都进入自动重连监控：配对可能正在
-        # Windows 后台完成，服务也可能需要在遥控器真正出现后重启。
+        # 真实配对变化/遥控在线时进入自动重连监控；无广播且无在线遥控的
+        # 纯空闲状态不建立监控窗口（见下方 2026-12-15 说明）。
         now_ts = time.time()
-        self._repair_followup_until = now_ts + 300.0
+        # A benign no-op with no remote present must not open the 300s
+        # follow-up window: nothing was repaired, so there is nothing to
+        # confirm by restarting the bridge.
+        if no_advertisement and not remote_online:
+            self._repair_followup_until = 0.0
+        else:
+            self._repair_followup_until = now_ts + 300.0
         self._repair_followup_last_restart = 0.0
         self._repair_followup_logged = False
         self._set_bluetooth_state(
@@ -1925,6 +1986,7 @@ class SettingsController(QObject):
         # 否则用户点「修复连接」后只看到异常文案、服务却什么都不做。
         restart_after_noop = (
             not ok and not removed and battery_missing
+            and not no_advertisement and not unpair_failed
             and self._automatic_restart_allowed(now_ts)
         )
         if restart_after_noop:
@@ -1952,7 +2014,7 @@ class SettingsController(QObject):
         self._remote_repair_restart_pending = False
         self.refreshRemoteDevices()
         if ok or removed or restart_after_noop:
-            QTimer.singleShot(0, self.restartBridge)
+            self._schedule_bridge_restart(automatic=automatic)
         self._log_pairing_repair(
             stage or "unknown",
             "restart" if (ok or removed or restart_after_noop) else "no_restart")
@@ -2065,6 +2127,23 @@ class SettingsController(QObject):
             return False
         return row.get("connected") is True
 
+    def _remote_currently_online(self) -> bool:
+        """Whether the active remote is genuinely on the link right now.
+
+        ``_remote_battery_level is None`` is only a fault signal while a remote
+        is actually connected. With no remote at home, an empty battery reading
+        is the expected idle state: treating it as damage used to start a
+        repair loop that kept restarting the service every ~20 seconds.
+        """
+        if self._bridge_connected:
+            return True
+        state = self._remote_connection_states.get(self.activeRemoteKey) or {}
+        if state.get("connected") is True:
+            return True
+        if self._idle_remote_connected():
+            return True
+        return self._remote_battery_level is not None
+
     def _stop_advertisement_watcher(self) -> None:
         watcher, self._advertisement_watcher = self._advertisement_watcher, None
         if watcher is not None:
@@ -2140,6 +2219,16 @@ class SettingsController(QObject):
                 seq, status["rssi"], self._bridge_running)
         except Exception:  # noqa: BLE001 - 日志失败不影响秒级重连
             pass
+        # 2026-12-15: an explicit user stop outranks every physical event.
+        # A remote arriving after the user clicked Stop must NOT start the
+        # service; only an explicit Start click may do that.
+        from . import bridge_stop_intent
+
+        if getattr(self, "_bridge_user_stopped", False) or bridge_stop_intent.is_stopped(
+                self._config_root):
+            self._bridge_user_stopped = True
+            self._set_launch_status("遥控器已到场；服务已由用户关闭，需手动启动。")
+            return
         # 广播比 Windows 的 AEP 状态早得多，且证明遥控器真的回来了：清掉
         # 所有「已经等够了、停止自愈」的预算，避免久未重连后必须人工点。
         self._auto_restart_attempts = 0
@@ -2150,7 +2239,12 @@ class SettingsController(QObject):
             # 占住自动启动节流，避免同一轮维护里 AEP 轮询又拉起一次。
             self._auto_start_last_at = now
             self._set_launch_status("检测到遥控器广播，正在自动启动服务…")
-            self.startBridge()
+            # A SimpleNamespace test double may only expose startBridge.
+            starter = getattr(self, "_start_bridge_internal", None)
+            if starter is None:
+                self.startBridge()
+            else:
+                starter()
             return
         woken = bridge_launcher.reconnect_in_process_bridge_now()
         self._set_launch_status("检测到遥控器广播，正在快速连接…")
@@ -2165,7 +2259,7 @@ class SettingsController(QObject):
             self._auto_restart_attempts += 1
             self._auto_restart_last_at = now
             self._log_pairing_repair("advertisement", "restart")
-            QTimer.singleShot(0, self.restartBridge)
+            self._schedule_bridge_restart(automatic=True)
             return
         # 正在做别的操作（忙碌/语音中）：等这一轮检查再试，别把广播事件丢掉。
         QTimer.singleShot(
@@ -2185,16 +2279,22 @@ class SettingsController(QObject):
         self._auto_restart_last_at = now
         self._log_pairing_repair("advertisement", "restart_unconfirmed")
         self._set_launch_status("遥控器正在广播，正在重建服务连接…")
-        QTimer.singleShot(0, self.restartBridge)
+        self._schedule_bridge_restart(automatic=True)
 
     def _maybe_auto_start_bridge(self, now: float) -> None:
         """Start the service on remote return without waiting for a click."""
 
+        # 2026-12-15: do not clear the manual-stop latch just because the
+        # remote went away. The user's Stop click is durable until they click
+        # Start, regardless of physical link changes.
+        from . import bridge_stop_intent
+
+        if getattr(self, "_bridge_user_stopped", False) or bridge_stop_intent.is_stopped(
+                self._config_root):
+            self._bridge_user_stopped = True
+            return
         connected = self._idle_remote_connected()
         if not connected:
-            # A manual stop only lasts while the remote stays linked. Once it
-            # leaves, the next approach is a new physical event and may auto-start.
-            self._bridge_stopped_by_user = False
             self._auto_start_last_at = 0.0
             return
         if (
@@ -2211,7 +2311,7 @@ class SettingsController(QObject):
             return
         self._auto_start_last_at = now
         self._set_launch_status("检测到遥控器回连，正在自动启动遥控器服务…")
-        self.startBridge()
+        self._start_bridge_internal()
 
     def _auto_restore_stopped_bridge(self, now: float) -> None:
         """Restore a service that should run even with no remote event.
@@ -2223,6 +2323,12 @@ class SettingsController(QObject):
         explicitly stops it.
         """
 
+        from . import bridge_stop_intent
+
+        if getattr(self, "_bridge_user_stopped", False) or bridge_stop_intent.is_stopped(
+                self._config_root):
+            self._bridge_user_stopped = True
+            return
         if (
             not self._bridge_desired_running
             or self._bridge_stopped_by_user
@@ -2239,7 +2345,33 @@ class SettingsController(QObject):
             return
         self._auto_restore_last_at = now
         self._set_launch_status("遥控器服务已停止，正在自动恢复…")
-        self.startBridge()
+        self._start_bridge_internal()
+
+    def _auto_switch_user_target(self, known: set[str]) -> str:
+        """Pick the newest connected remote only after the current one leaves.
+
+        The active key is sticky while Windows still reports it connected:
+        several remotes can be paired and connected at once, but switching
+        among them would restart the bridge and make the OS link flap. Only a
+        genuine disconnect opens the selection, and then the most recently
+        connected remote wins.
+        """
+        key = self.activeRemoteKey
+        current = self._remote_connection_states.get(key) or {}
+        if current.get("connected") is True:
+            return ""
+        connected = []
+        for candidate, row in self._remote_connection_states.items():
+            if (candidate == key or candidate not in known
+                    or row.get("connected") is not True):
+                continue
+            stamp = row.get("connected_at")
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                stamp = row.get("observed_at") or 0.0
+            connected.append((float(stamp), candidate))
+        if not connected:
+            return ""
+        return max(connected)[1]
 
     @Slot(bool)
     def runAutomaticMaintenance(self, restartNeeded: bool) -> None:
@@ -2273,11 +2405,12 @@ class SettingsController(QObject):
         state = self._remote_connection_states.get(key) or {}
         connected = state.get("connected")
         connected = connected if connected is True or connected is False else None
-        # 一台电脑多只遥控：只在本机当前只连着一只、且不是当前用户时自动
-        # 切换 active key，config.switch_remote_settings 会把按键/语音配置
-        # 一起切过去。忙/未扫描/修复中不切换，避免打断正在进行的流程。
+        # 多台已配对已连接时保持当前用户稳定；只有当前设备确实断开，才从仍
+        # 连接的设备里选最近连接的一只。切换会停服务/改配置/重启，忙碌或刚
+        # 切换过都留出冷却窗，避免两只遥控把彼此反复踢成当前设备。
         if (
             self.autoSwitchRemoteUser
+            and now - self._auto_switch_last_at >= _AUTO_SWITCH_USER_COOLDOWN_SECONDS
             and not self._remote_selection_busy
             and not self._remote_scan_busy
             and self._remote_scan_valid
@@ -2286,15 +2419,10 @@ class SettingsController(QObject):
             from . import remote_selection
             known = {row["key"] for row in self._remote_devices
                      if row["profile"] in remote_selection.KNOWN_PROFILES}
-            candidates = [
-                candidate
-                for candidate, row in self._remote_connection_states.items()
-                if row.get("connected") is True
-                and candidate != key
-                and candidate in known
-            ]
-            if len(candidates) == 1:
-                self.useRemoteDevice(candidates[0])
+            target = self._auto_switch_user_target(known)
+            if target:
+                self._auto_switch_last_at = now
+                self.useRemoteDevice(target)
                 return
         # 服务未运行时 bridge 自己的被动监视器已随进程退出，必须由设置窗口
         # 接手观察；一旦 Windows 报告选中的遥控器回连就直接拉起服务，后续
@@ -2307,7 +2435,14 @@ class SettingsController(QObject):
         # 用户现场判据：Windows 的「已连接」不等于遥控器可用；右下角电量
         # 组件不显示才是真正不可用。服务运行时迟迟收不到 GATT 电量即触发
         # 自动修复，宽限期避免把正常的连接初始化误判为损坏。
-        battery_missing = self._bridge_running and self._remote_battery_level is None
+        # 2026-12-15: no connected remote means no battery telemetry is
+        # expected. Without this guard a completely idle machine still enters
+        # battery-missing repair after the grace period.
+        battery_missing = (
+            self._bridge_running
+            and self._remote_battery_level is None
+            and self._remote_currently_online()
+        )
         if battery_missing:
             if self._battery_missing_since is None:
                 self._battery_missing_since = now
@@ -2338,7 +2473,7 @@ class SettingsController(QObject):
                 self._repair_followup_logged = False
                 self._log_pairing_repair("reconnect", "restart")
                 self._set_launch_status("遥控器已回连，正在自动重建服务连接…")
-                QTimer.singleShot(2000, self.restartBridge)
+                self._schedule_bridge_restart(automatic=True, delay_ms=2000)
                 return
         # 修复后的全自动闭环：Windows 的「已连接」会骗人，仍以电量组件出现
         # 作为遥控器真的重新可用的判据；期间自动重启服务直到它出现。
@@ -2416,6 +2551,7 @@ class SettingsController(QObject):
             return
         if (
             followup_active and self._remote_battery_level is None
+            and self._remote_currently_online()
             and not self._auto_repair_in_flight
             and now - self._repair_followup_last_restart >= 20.0
             and self._auto_restart_attempts < 3
@@ -2428,14 +2564,19 @@ class SettingsController(QObject):
             self._auto_restart_last_at = now
             self._log_pairing_repair("reconnect_followup", "restart")
             self._set_launch_status("配对已修复，正在自动重启服务确认遥控器重连…")
-            QTimer.singleShot(0, self.restartBridge)
+            self._schedule_bridge_restart(automatic=True)
             return
         if not restartNeeded:
             # A single healthy frame inside a source_unconfirmed restart
             # loop must not reset the budget and let the loop run forever.
             # Battery still missing means the remote is unusable, so keep the
-            # restart budget too.
-            if not host_unconfirmed and not battery_unavailable:
+            # restart budget too. The same applies to an active reconnect
+            # follow-up: resetting here made the 20s loop endless.
+            if (
+                not host_unconfirmed
+                and not battery_unavailable
+                and not followup_active
+            ):
                 self._auto_restart_attempts = 0
             return
         if host_unconfirmed:
@@ -2667,6 +2808,7 @@ class SettingsController(QObject):
             return
         saved = self._save_remote_selection(updated, allow_legacy_binding=allow_legacy_binding)
         if saved:
+            self._auto_switch_last_at = time.time()
             self._remote_feedback(("已保存当前设备；其它页面已同步。" if self.activeRemoteReady
                                   else "已保存选择；当前型号尚未提供接收。")
                                   if updated["active"] else "当前设备已移除，请重新选择设备。")
@@ -2693,6 +2835,8 @@ class SettingsController(QObject):
         if value == self._bridge_running:
             return
         self._bridge_running = value
+        if value:
+            self._bridge_user_stopped = False
         self.bridgeRunningChanged.emit()
         self.trayStateChanged.emit()
 
@@ -3615,12 +3759,23 @@ class SettingsController(QObject):
                         self._application_exit_intent,
                     ),
                 )
-            except audio_output.AudioOutputUnavailableError:
-                result = (
-                    False,
-                    "所选语音输出设备无法实际打开；"
-                    "若会议或通话软件正在占用该设备，请先退出后重试。",
-                )
+            except audio_output.AudioOutputUnavailableError as exc:
+                # 2026-12-15: distinguish a transient occupied device from a
+                # timeout/probe failure. The old single message blamed every
+                # failure on meeting software and hid our own restart races.
+                reason = getattr(exc, "reason", "")
+                if reason in {"timeout", "cancelled"}:
+                    result = (False, "输出端点检查超时，请稍后重试。")
+                elif reason == "probe_failed":
+                    result = (False, "输出端点检查失败，请稍后重试。")
+                elif reason == "missing":
+                    result = (False, "所选输出端点已不可用，请重新选择。")
+                else:
+                    result = (
+                        False,
+                        "所选语音输出设备无法实际打开；"
+                        "若会议或通话软件正在占用该设备，请先退出后重试。",
+                    )
             except Exception:  # noqa: BLE001 - keep UI text sanitized
                 result = (False, "输出端点检查失败，请稍后重试。")
             else:
@@ -4552,6 +4707,8 @@ class SettingsController(QObject):
                 },
                 button_inject_modes=self._model.to_inject_mode_map(),
                 validate_voice_hotkeys=False,
+                # 只有应用档案把「未设置」当成“明确清掉”；全局布局保持原语义。
+                secondary_unset_is_disabled=bool(self._mapping_edit_target),
             )
         except settings_ui.SettingsValidationError as exc:
             button_name = (
@@ -4578,8 +4735,14 @@ class SettingsController(QObject):
         if self._mapping_edit_target:
             store = self._app_profile_store()
             try:
-                store.update_mapping(self._mapping_edit_target,
-                                     app_profiles.snapshot(new_bindings, self._selected_device_id()))
+                store.update_mapping(
+                    self._mapping_edit_target,
+                    app_profiles.overlay_snapshot(
+                        new_bindings,
+                        self._selected_device_id(),
+                        global_bindings=self._bindings,
+                    ),
+                )
                 app_name = store.get(self._mapping_edit_target)["name"]
             except Exception as exc:  # noqa: BLE001 - a Qt slot must not escape
                 self._set_error_message(
@@ -5548,6 +5711,7 @@ class SettingsController(QObject):
     ) -> bool:
         """Persist one voice-page change and refresh every dependent view."""
 
+        new_config = config.remember_voice_key_configs(new_config)
         previous_labels = config.voice_key_labels(self._config)
         config_path = config.config_path(self._config_root)
         try:
@@ -6335,16 +6499,20 @@ class SettingsController(QObject):
 
         模式2 采用户选中的本机麦克风。模式1 的遥控器音频由 resident
         进程写进 VB-CABLE 的 CABLE Input，设置进程拿不到那条流，
-        就去听它的回环端 CABLE Output；没装 VB-CABLE 时才退回系统
-        默认录音设备。
+        就去听它的回环端 CABLE Output；没装 VB-CABLE 时不打开任何
+        录音设备，避免占用电脑自带麦克风（2026-12-15）。
         """
 
         if self._get_voice_input_source() == config.VOICE_INPUT_SOURCE_LOCAL:
             return config.voice_local_input_device(self._config)
+        # 2026-12-15: remote-voice mode must not open the system default
+        # microphone just to draw a level bar. If VB-CABLE is missing there is
+        # no remote-audio loopback to observe; opening the default input used
+        # to hold the built-in mic and broke other apps' capture.
         for name in local_microphone_windows.list_input_devices():
             if audio_output.is_cable_output_endpoint(name):
                 return name
-        return local_microphone_windows.default_input_device_name()
+        return ""
 
     def _restart_microphone_level_capture(self) -> None:
         if not self._microphone_level_timer.isActive():
@@ -6638,10 +6806,9 @@ class SettingsController(QObject):
         profile = self._selected_device_id()
         store = self._app_profile_store()
         try:
-            mapping = app_profiles.snapshot(self._bindings, profile)
             restored = self._openmexia_read_app_stash(profile)
-            if restored is not None:
-                mapping = restored
+            mapping = (restored if restored is not None
+                       else app_profiles.empty_mapping(profile))
             identity = store.ensure_app(
                 openmexia_client.APP_PROFILE_NAME,
                 openmexia_client.PROCESS_NAME,
@@ -7824,7 +7991,7 @@ class SettingsController(QObject):
             self._start_bridge_requested or self._launch_bridge_on_app_start
         ) and not self._bridge_running:
             self._start_bridge_requested = False
-            self.startBridge()
+            self._start_bridge_internal()
 
     @Slot(result=bool)
     def canAutoSaveMappingBeforeExit(self) -> bool:
@@ -8190,7 +8357,7 @@ class SettingsController(QObject):
                 self._start_bridge_requested = False
             elif running is False and not self._get_bridge_launch_busy():
                 self._start_bridge_requested = False
-                self.startBridge()
+                self._start_bridge_internal()
 
     @Slot()
     def startKeyDetection(self) -> None:
@@ -8587,6 +8754,24 @@ class SettingsController(QObject):
         self._set_bridge_reconnect_busy(False)
         self._refresh_bridge_status()
 
+    def _schedule_bridge_restart(
+        self,
+        *,
+        automatic: bool,
+        delay_ms: int = 0,
+    ) -> None:
+        """Schedule a bridge restart with the correct intent label.
+
+        Automatic self-healing must not go through ``restartBridge()``: that
+        public slot is the user's manual action and labels the stop as
+        ``user_restart``. Field logs were unreadable for that reason.
+        """
+
+        QTimer.singleShot(
+            delay_ms,
+            lambda: self._begin_bridge_restart(automatic=automatic),
+        )
+
     def _begin_bridge_restart(
         self,
         *,
@@ -8606,7 +8791,7 @@ class SettingsController(QObject):
         ):
             return
         if not self._bridge_running:
-            self.startBridge()
+            self._start_bridge_internal()
             return
         status = bridge_runtime_status.read_status(self._config_root)
         if status is not None and status.voice_active and not allow_active_voice:
@@ -8777,8 +8962,25 @@ class SettingsController(QObject):
 
     @Slot()
     def startBridge(self) -> None:
-        """Start the bridge without saving unrelated unsaved page edits."""
+        """Explicit Start click: the only action that lifts a manual stop.
 
+        Internal auto paths call ``_start_bridge`` with ``manual=False`` so a
+        remote returning cannot clear the latch on the user's behalf.
+        """
+
+        from . import bridge_stop_intent
+
+        bridge_stop_intent.clear(self._config_root)
+        self._bridge_user_stopped = False
+        self._bridge_stopped_by_user = False
+        self._start_bridge(manual=True)
+
+    def _start_bridge_internal(self) -> None:
+        """Start without changing the manual-stop latch (auto paths use this)."""
+
+        self._start_bridge(manual=False)
+
+    def _start_bridge(self, *, manual: bool) -> None:
         if self.configurationReadOnly:
             return
         if self._remote_selection_busy:
@@ -8909,6 +9111,10 @@ class SettingsController(QObject):
             )
             return
 
+        from . import bridge_stop_intent
+
+        bridge_stop_intent.mark_stopped(self._config_root)
+        self._bridge_user_stopped = True
         self._bridge_recovery_running = True
         self._bridge_desired_running = False
         self._bridge_stopped_by_user = True
@@ -9491,9 +9697,9 @@ class SettingsController(QObject):
                 identity = store.ensure_app(
                     display,
                     process,
-                    # A new application starts from the global layout; the
-                    # caller decides whether it becomes the edit target.
-                    app_profiles.snapshot(self._bindings, profile),
+                    # A new application inherits the global layout until the
+                    # user changes a key; only the override is stored.
+                    app_profiles.empty_mapping(profile),
                 )
             entry = store.get(identity)
             # Follow the Logi Options+ flow: adding an application starts
@@ -9509,10 +9715,10 @@ class SettingsController(QObject):
                     self.mappingEditTargetChanged.emit()
                     self._load_bindings_into_model()
             self._refresh_mapping_presets()
-            message = f"已添加「{entry['name']}」；它的按键映射与全局设置分开保存。"
+            message = f"已添加「{entry['name']}」；它默认沿用全局布局，改过的按键只对它生效。"
             if switched:
                 message = (f"已添加「{entry['name']}」；按键列表已切换到它，"
-                           "这里改的按键只对这个应用生效。")
+                           "默认沿用全局布局，这里改的按键只对这个应用生效。")
             return {"ok": True, "id": identity, "message": message}
         except Exception as exc:  # noqa: BLE001 - Qt slots must not escape
             detail = str(exc)

@@ -615,7 +615,10 @@ function handleControl(message) {
       return;
     }
     if (action === "reject_copy_handle") {
-      resetCopyOwnership();
+      // Only the stale candidate was disproved. A second remote joining the
+      // same HID host must not tear down an already device-proven binding;
+      // otherwise its Home key is passed through to Windows natively.
+      pendingCopyCandidate = null;
       exclusiveSourceVerified = false;
       acknowledgeControl(action, true, "unbound", "");
       return;

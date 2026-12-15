@@ -44,6 +44,10 @@ STATUS_FILENAME = "remote-connection-status.json"
 _SCOPED_STATUS_FILENAME_TEMPLATE = "remote-connection-status-{scope}.json"
 SCHEMA_VERSION = 1
 CONTAINER_PROPERTY = "System.Devices.Aep.ContainerId"
+# Windows 10/BARROT can report a different ContainerId to AEP and PnP. The
+# paired scan already reads both; the live connection monitor must do the same
+# or the saved active key can never be matched to its own connected device.
+PNP_CONTAINER_PROPERTY = "System.Devices.ContainerId"
 CONNECTED_PROPERTY = "System.Devices.Aep.IsConnected"
 # Some Win10 Bluetooth stacks (notably BARROT) never populate the AEP flag for
 # a paired HID remote; the classic device interface property is the fallback.
@@ -470,9 +474,9 @@ class RemoteConnectionMonitor:
             winrt.device_information.
             find_all_async_aqs_filter_and_additional_properties(
                 selector,
-                [CONTAINER_PROPERTY, CONNECTED_PROPERTY,
-                 DEVICE_CONNECTED_PROPERTY, PRESENT_PROPERTY,
-                 SIGNAL_PROPERTY],
+                [CONTAINER_PROPERTY, PNP_CONTAINER_PROPERTY,
+                 CONNECTED_PROPERTY, DEVICE_CONNECTED_PROPERTY,
+                 PRESENT_PROPERTY, SIGNAL_PROPERTY],
             ),
             timeout=_WINRT_POLL_TIMEOUT_SECONDS,
         )
@@ -481,6 +485,17 @@ class RemoteConnectionMonitor:
         # 系统显示「已配对」而属性仍报连接). Ask the same selector so the
         # settings window follows the OS exactly. If the call fails we fall
         # back to the property-derived value rather than claiming a disconnect.
+        def identity_keys(info: object, primary: str) -> set[str]:
+            """All saved keys that name this one physical remote."""
+            keys = set()
+            try:
+                keys.update(remote_selection.device_bound_keys(info))
+            except (OSError, TypeError, ValueError):
+                pass
+            if remote_selection.valid_key(primary):
+                keys.add(primary)
+            return keys
+
         connected_keys: set[str] | None = None
         try:
             connected_selector = (
@@ -506,13 +521,17 @@ class RemoteConnectionMonitor:
                 raise AttributeError(
                     "DeviceInformation.find_all_async_aqs_filter_and_additional_properties")
             connected_devices = await asyncio.wait_for(
-                find_connected(connected_selector, [CONTAINER_PROPERTY]),
+                find_connected(
+                    connected_selector,
+                    [CONTAINER_PROPERTY, PNP_CONTAINER_PROPERTY],
+                ),
                 timeout=_WINRT_POLL_TIMEOUT_SECONDS,
             )
+
             connected_keys = set()
             for info in connected_devices:
                 try:
-                    connected_keys.add(remote_selection.candidate_key(info))
+                    primary = remote_selection.candidate_key(info)
                 except (
                     remote_selection.SelectionError,
                     OSError,
@@ -520,6 +539,7 @@ class RemoteConnectionMonitor:
                     ValueError,
                 ):
                     continue
+                connected_keys.update(identity_keys(info, primary))
         except Exception as exc:  # noqa: BLE001 - optional OS signal, never fatal
             self._logger.info(
                 "remote connection monitor connected-list query failed: "
@@ -527,9 +547,10 @@ class RemoteConnectionMonitor:
                 type(exc).__name__, exc)
             connected_keys = None
         observed: dict[str, dict] = {}
+        owners: dict[str, str] = {}
         for info in devices:
             try:
-                key = remote_selection.candidate_key(info)
+                primary = remote_selection.candidate_key(info)
             except (
                 remote_selection.SelectionError,
                 OSError,
@@ -552,15 +573,24 @@ class RemoteConnectionMonitor:
                 signal = properties.get(SIGNAL_PROPERTY)
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
-            observed[key] = {
-                "connected": (
-                    key in connected_keys
-                    if connected_keys is not None
-                    else tristate_bool(connected)
-                ),
+            connected_value = (
+                bool(identity_keys(info, primary) & connected_keys)
+                if connected_keys is not None
+                else tristate_bool(connected)
+            )
+            row = {
+                "connected": connected_value,
                 "present": tristate_bool(present),
                 "signal": signal_percent(signal),
             }
+            for alias in identity_keys(info, primary):
+                owner = owners.setdefault(alias, primary)
+                # Two devices claiming one container key are ambiguous; never
+                # let that alias masquerade as a live selected link.
+                if owner != primary:
+                    observed[alias] = dict(row, connected=False)
+                else:
+                    observed[alias] = row
         return observed
 
     # -- state publication -------------------------------------------------

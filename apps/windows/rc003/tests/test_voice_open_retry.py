@@ -6,10 +6,12 @@
 
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
-from motedeck import chromecast_observation, chromecast_voice_receiver
+from motedeck import chromecast_observation, chromecast_voice, chromecast_voice_receiver
 from motedeck.chromecast_pipe_windows import PipeError
+from motedeck.chromecast_voice import FALLBACK_CAPABILITIES
 from motedeck.chromecast_voice_receiver import VoiceReceiver
 
 
@@ -127,6 +129,32 @@ class VoiceOpenRetryTests(unittest.TestCase):
         self.assertEqual(len(device.calls), 1)
         self.assertEqual(device.resets, 0)
         self.assertEqual(recorder.stages(), ["voice_open_begin", "voice_unavailable"])
+
+
+class VoiceCapsFallbackTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            chromecast_voice_receiver.config, "load_config", return_value={}
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(chromecast_voice_receiver, "CAPABILITIES_TIMEOUT", .01)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_caps_timeout_falls_back_to_standard_v1(self):
+        device = SimpleNamespace(write_voice=mock.AsyncMock())
+        recorder = _Recorder()
+        receiver = VoiceReceiver(
+            device, recorder.send,
+            observation=chromecast_observation.Observation(recorder.row),
+        )
+
+        asyncio.run(receiver._negotiate())
+
+        self.assertEqual(receiver.capabilities, FALLBACK_CAPABILITIES)
+        self.assertTrue(chromecast_voice.supported_capabilities(receiver.capabilities))
+        self.assertIn("voice_caps_timeout_fallback", recorder.stages())
 
 
 if __name__ == "__main__":

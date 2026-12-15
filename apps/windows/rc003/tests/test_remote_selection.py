@@ -44,7 +44,7 @@ class SelectionContractTests(unittest.TestCase):
         devices = [SimpleNamespace(name=name, properties={"System.Devices.Aep.ContainerId": value})
                    for name, value in (
                        ("mi rc", "11111111-1111-4111-8111-111111111111"),
-                       ("Google TV Remote", "22222222-2222-4222-8222-222222222222"),
+                       ("Generic TV Remote", "22222222-2222-4222-8222-222222222222"),
                        (" \x00\n ", "33333333-3333-4333-8333-333333333333"))]
         winrt = SimpleNamespace(
             bluetooth_le_device=SimpleNamespace(get_device_selector_from_pairing_state=mock.Mock(return_value="paired")),
@@ -54,7 +54,7 @@ class SelectionContractTests(unittest.TestCase):
             self.assertEqual(selection.scan_main([str(path)]), 0)
             rows = {row["key"]: row for row in selection._read_scan_result(str(path), 0)}
             self.assertEqual(rows[A]["label"], selection.label(A, selection.RC001_PROFILE))
-            self.assertEqual(rows[B]["label"], "Google TV Remote（暂不支持）")
+            self.assertEqual(rows[B]["label"], "Generic TV Remote（暂不支持）")
             unnamed = selection.container_key(devices[2].properties["System.Devices.Aep.ContainerId"])
             self.assertEqual(rows[unnamed]["label"], f"未命名蓝牙设备 · {unnamed[:6].upper()}（暂不支持）")
             with self.assertRaises(selection.SelectionError):
@@ -90,6 +90,22 @@ class SelectionContractTests(unittest.TestCase):
         self.assertNotIn(new_aep, json.dumps(rows))
         self.assertNotIn(old_pnp, json.dumps(rows))
 
+    def test_google_tv_remote_broadcast_name_is_chromecast(self):
+        # 第三方 G9N9N 广播 "Google TV Remote"，硬件身份与官方款一致。
+        device = SimpleNamespace(name="Google TV Remote",
+                                 properties={"System.Devices.Aep.ContainerId": "22222222-2222-4222-8222-222222222222"})
+        winrt = SimpleNamespace(
+            bluetooth_le_device=SimpleNamespace(get_device_selector_from_pairing_state=mock.Mock(return_value="paired")),
+            device_information=SimpleNamespace(find_all_async_aqs_filter_and_additional_properties=mock.AsyncMock(return_value=[device])))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ble_transport_winrt, "_import_winrt", return_value=winrt):
+            path = Path(directory) / "scan.json"
+            self.assertEqual(selection.scan_main([str(path)]), 0)
+            rows = {row["key"]: row for row in selection._read_scan_result(str(path), 0)}
+            self.assertEqual(rows[B]["profile"], selection.CHROMECAST_PROFILE)
+            self.assertEqual(rows[B]["label"], selection.label(B, selection.CHROMECAST_PROFILE))
+            saved = selection.add_device(selection.empty_selection(), rows[B])
+            self.assertEqual(saved["devices"], [{"key": B, "profile": "chromecast-remote"}])
+
     def test_old_config_requires_explicit_choice_without_touching_mappings(self):
         self.assertEqual(selection.active_key(config.default_config()), "")
         with self.assertRaises(selection.SelectionError):
@@ -119,6 +135,35 @@ class SelectionContractTests(unittest.TestCase):
         dropped = selection.normalize(dict(
             saved_selection(), devices=[{"key": A, "profile": "unsupported"}]))
         self.assertEqual(dropped, {"schema": 1, "devices": [], "active": ""})
+
+    def test_voice_key_configs_follow_remote_user_switch(self):
+        devices = [{"key": key, "profile": selection.CHROMECAST_PROFILE}
+                   for key in (A, B)]
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            bindings_path = Path(directory) / "key_bindings.json"
+            settings = config.default_config()
+            settings[selection.KEY] = {"schema": 1, "active": A, "devices": devices}
+            settings = config.remember_voice_key_configs(
+                config.update_voice_key_config(
+                    settings, 1, name="甲遥控的语音键"))
+            config.save_config(config_path, settings)
+            config.save_key_bindings(
+                bindings_path, config.default_key_bindings(selection.CHROMECAST_PROFILE))
+            settings = config.set_voice_key_configs_for(
+                settings, B, [{"id": 1, "name": "乙遥控的语音键"}])
+            config.save_config(config_path, settings)
+
+            switched, _ = config.switch_remote_settings(
+                config_path, bindings_path,
+                {"schema": 1, "active": B, "devices": devices})
+            self.assertEqual(
+                config.voice_key_configs(switched)[0]["name"], "乙遥控的语音键")
+            switched, _ = config.switch_remote_settings(
+                config_path, bindings_path,
+                {"schema": 1, "active": A, "devices": devices})
+            self.assertEqual(
+                config.voice_key_configs(switched)[0]["name"], "甲遥控的语音键")
 
     def test_scan_reads_model_number_so_shared_bluetooth_name_is_not_shown_as_pro(self):
         # 两台小米遥控器广播名相同，列表必须靠设备信息里的型号串分辨，
@@ -1198,6 +1243,151 @@ class SelectionQmlTests(unittest.TestCase):
             self.assertIn('"warnings": []', result.stdout)
 
 
+_CLOSE_WHILE_BUSY_PROBE = _QML_PROBE.split("click('selectRemoteButton')")[0] + r'''
+from PySide6.QtCore import QMetaObject
+# 后台切换迟迟不返回时，X 与 Esc 仍必须能关掉弹窗。
+controller._remote_feedback('正在结束旧设备的按键和录音…', busy=True)
+click('selectRemoteButton')
+for _ in range(8): app.processEvents()
+dlg = item('remoteDeviceDialog')
+assert dlg.property('dismissalEnabled')
+assert item('closeRemoteDialogButton').property('enabled')
+click('closeRemoteDialogButton')
+for _ in range(8): app.processEvents()
+assert not dlg.property('visible')
+controller.shutdownBackgroundTasks()
+m._shutdown_diagnostics_workers()
+assert not warnings, warnings
+print(json.dumps({'case': 'close-while-busy'}))
+'''
+
+_IMPORT_USER_PROBE = _QML_PROBE.split("click('selectRemoteButton')")[0] + r'''
+from PySide6.QtCore import QMetaObject, QUrl
+import tempfile, json
+from motedeck import config as cfg, remote_selection as sel, remote_settings as rs
+item('tabBar').setProperty('currentIndex', 3)
+for _ in range(12): app.processEvents()
+devices = [{'key': A, 'profile': sel.CHROMECAST_PROFILE},
+           {'key': B, 'profile': sel.CHROMECAST_PROFILE}]
+settings = cfg.load_config(cfg.config_path(cfg.config_root()))
+settings[sel.KEY] = dict(settings.get(sel.KEY) or {}, schema=1, active=A, devices=devices)
+cfg.save_config(cfg.config_path(cfg.config_root()), settings)
+controller._config = settings
+controller._on_remote_devices_ready((devices, ''))
+controller.remoteSelectionChanged.emit()
+for _ in range(8): app.processEvents()
+controller._config['gain_db'] = 9
+assert controller.recaptureRemoteUserSettings(A)
+with tempfile.TemporaryDirectory() as td:
+    source = os.path.join(td, 'source.json')
+    export = os.path.join(td, 'export.json')
+    result = controller.exportUserConfiguration(A, QUrl.fromLocalFile(source).toString())
+    assert result['ok'], result
+    assert os.path.isfile(source)
+    # 用户页的导出/导入 FileDialog 必须读 Qt 6 的 selectedFile。
+    click('exportRemoteUserButton1')
+    for _ in range(8): app.processEvents()
+    export_dialog = item('exportUserConfigurationDialog')
+    assert export_dialog.property('visible')
+    export_dialog.setProperty('selectedFile', QUrl.fromLocalFile(export))
+    QMetaObject.invokeMethod(export_dialog, 'accepted')
+    for _ in range(8): app.processEvents()
+    assert os.path.isfile(export), item('userFeedbackText').property('text')
+
+    click('importRemoteUserButton1')
+    for _ in range(8): app.processEvents()
+    import_dialog = item('importUserConfigurationDialog')
+    assert import_dialog.property('visible')
+    import_dialog.setProperty('selectedFile', QUrl.fromLocalFile(source))
+    QMetaObject.invokeMethod(import_dialog, 'accepted')
+    for _ in range(12): app.processEvents()
+    confirm = item('userImportConfirmDialog')
+    assert confirm.property('visible'), item('userFeedbackText').property('text')
+    QMetaObject.invokeMethod(confirm, 'accept')
+    for _ in range(8): app.processEvents()
+stored = json.loads(cfg.config_path(cfg.config_root()).read_text(encoding='utf-8'))
+assert stored[rs.STORE]['records'][B].get('gain_db') == 9, stored[rs.STORE]['records'].get(B)
+controller.shutdownBackgroundTasks()
+m._shutdown_diagnostics_workers()
+assert not warnings, warnings
+print(json.dumps({'case': 'user-config-file-dialogs'}))
+'''
+
+_OFFLINE_USER_CARD_PROBE = _QML_PROBE.split("click('selectRemoteButton')")[0] + r'''
+from motedeck import config as cfg, remote_selection as sel
+item('tabBar').setProperty('currentIndex', 3)
+for _ in range(12): app.processEvents()
+settings = cfg.load_config(cfg.config_path(cfg.config_root()))
+settings[sel.KEY] = dict(settings.get(sel.KEY) or {}, schema=1, active=A,
+                          devices=[{'key': B, 'profile': sel.CHROMECAST_PROFILE},
+                                   {'key': A, 'profile': sel.CHROMECAST_PROFILE}])
+cfg.save_config(cfg.config_path(cfg.config_root()), settings)
+controller._config = settings
+controller._on_remote_devices_ready(([{'key': A, 'profile': sel.CHROMECAST_PROFILE}], ''))
+controller.remoteSelectionChanged.emit()
+for _ in range(10): app.processEvents()
+assert find_all('remoteUserRow0')
+assert find_all('remoteUserRow1')
+assert not find_all('remoteUserRow0')[0].property('dimmed')
+assert find_all('remoteUserRow1')[0].property('dimmed')
+desc = find_all('remoteUserRow1_descriptionLabel')[0]
+assert '未连接' in desc.property('text'), desc.property('text')
+controller.shutdownBackgroundTasks()
+m._shutdown_diagnostics_workers()
+assert not warnings, warnings
+print(json.dumps({'case': 'offline-user-card'}))
+'''
+
+
+_SWITCH_FEEDBACK_PROBE = _QML_PROBE.split("click('selectRemoteButton')")[0] + r'''
+from motedeck import config as cfg, remote_selection as sel
+item('tabBar').setProperty('currentIndex', 3)
+for _ in range(12): app.processEvents()
+devices = [{'key': A, 'profile': sel.CHROMECAST_PROFILE},
+           {'key': B, 'profile': sel.CHROMECAST_PROFILE}]
+settings = cfg.load_config(cfg.config_path(cfg.config_root()))
+settings[sel.KEY] = dict(settings.get(sel.KEY) or {}, schema=1, active=A, devices=devices)
+cfg.save_config(cfg.config_path(cfg.config_root()), settings)
+controller._config = settings
+controller._on_remote_devices_ready((devices, ''))
+controller.remoteSelectionChanged.emit()
+for _ in range(8): app.processEvents()
+controller.useRemoteDevice = lambda key: controller._remote_feedback(
+    '旧设备未能正常停止，原选择保留。')
+click('useRemoteUserButton1')
+for _ in range(8): app.processEvents()
+assert '旧设备未能正常停止' in item('userFeedbackText').property('text')
+controller.shutdownBackgroundTasks()
+m._shutdown_diagnostics_workers()
+assert not warnings, warnings
+print(json.dumps({'case': 'user-switch-feedback'}))
+'''
+
+
+class UserPageFileDialogTests(unittest.TestCase):
+    def _run_probe(self, source: str) -> str:
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, LOCALAPPDATA=directory, QT_QPA_PLATFORM="offscreen",
+                       TEST_ISOLATED_ROOT=directory, MOTEDECK_DISABLE_LIVE_INPUT="1",
+                       PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+            result = subprocess.run([sys.executable, "-c", source], env=env,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+    def test_device_dialog_closes_while_backend_is_busy(self):
+        self.assertIn('close-while-busy', self._run_probe(_CLOSE_WHILE_BUSY_PROBE))
+
+    def test_user_config_import_and_export_use_selected_file(self):
+        self.assertIn('user-config-file-dialogs', self._run_probe(_IMPORT_USER_PROBE))
+
+    def test_offline_user_card_is_greyed_and_last(self):
+        self.assertIn('offline-user-card', self._run_probe(_OFFLINE_USER_CARD_PROBE))
+
+    def test_user_page_shows_switch_failure(self):
+        self.assertIn('user-switch-feedback', self._run_probe(_SWITCH_FEEDBACK_PROBE))
+
+
 class AutomaticMaintenanceTests(unittest.TestCase):
     """The no-click loop: only link flapping unpairs; restarts are separate."""
 
@@ -1251,6 +1441,63 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             self._link(controller, value)
             controller.runAutomaticMaintenance(restart_needed)
 
+    def _auto_switch_setup(self, keys):
+        controller = self._controller()
+        devices = [{"key": key, "profile": selection.CHROMECAST_PROFILE}
+                   for key in keys]
+        settings = config.load_config(config.config_path(config.config_root()))
+        settings[selection.KEY] = {"schema": 1, "active": A, "devices": devices}
+        config.save_config(config.config_path(config.config_root()), settings)
+        controller._config = config.load_config(config.config_path(config.config_root()))
+        controller._on_remote_devices_ready((devices, ""))
+        controller._refresh_remote_connection_states = lambda: None
+        controller._auto_switch_last_at = 0.0
+        return controller
+
+    def test_auto_switch_keeps_the_current_remote_when_both_are_connected(self):
+        controller = self._auto_switch_setup((A, B))
+        controller._remote_connection_states = {
+            A: {"connected": True, "connected_at": 100.0},
+            B: {"connected": True, "connected_at": 900.0},
+        }
+        with mock.patch.object(controller, "useRemoteDevice") as use:
+            controller.runAutomaticMaintenance(False)
+        use.assert_not_called()
+
+    def test_auto_switch_picks_the_most_recently_connected_after_a_disconnect(self):
+        third = selection.container_key("33333333-3333-4333-8333-333333333333")
+        controller = self._auto_switch_setup((A, B, third))
+        controller._remote_connection_states = {
+            A: {"connected": False, "connected_at": 10.0},
+            B: {"connected": True, "connected_at": 100.0},
+            third: {"connected": True, "connected_at": 200.0},
+        }
+        with mock.patch.object(controller, "useRemoteDevice") as use:
+            controller.runAutomaticMaintenance(False)
+        use.assert_called_once_with(third)
+
+    def test_auto_switch_cooldown_blocks_an_immediate_second_switch(self):
+        controller = self._auto_switch_setup((A, B))
+        controller._remote_connection_states = {
+            A: {"connected": False, "connected_at": 10.0},
+            B: {"connected": True, "connected_at": 200.0},
+        }
+        controller._auto_switch_last_at = time.time()
+        with mock.patch.object(controller, "useRemoteDevice") as use:
+            controller.runAutomaticMaintenance(False)
+        use.assert_not_called()
+
+    def test_auto_switch_is_blocked_during_application_exit(self):
+        controller = self._auto_switch_setup((A, B))
+        controller._remote_connection_states = {
+            A: {"connected": False, "connected_at": 10.0},
+            B: {"connected": True, "connected_at": 200.0},
+        }
+        controller._application_exit_requested = True
+        with mock.patch.object(controller, "useRemoteDevice") as use:
+            controller.runAutomaticMaintenance(False)
+        use.assert_not_called()
+
     def test_remote_return_auto_starts_a_stopped_service(self):
         controller = self._controller(connected=False)
         controller._set_bridge_running(False)
@@ -1260,8 +1507,10 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             snapshot=lambda: {A: {"connected": True}},
             stop=lambda: None,
         )
-        with mock.patch.object(controller, "startBridge") as start:
+        with mock.patch.object(controller, "_start_bridge_internal") as start:
             controller.runAutomaticMaintenance(False)
+        # Auto start goes through the internal helper, not the manual slot
+        # (which clears the user-stop latch).
         start.assert_called_once_with()
 
     def test_manual_stop_is_not_overridden_while_remote_stays_linked(self):
@@ -1274,7 +1523,7 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             snapshot=lambda: {A: {"connected": True}},
             stop=lambda: None,
         )
-        with mock.patch.object(controller, "startBridge") as start:
+        with mock.patch.object(controller, "_start_bridge_internal") as start:
             controller.runAutomaticMaintenance(False)
         start.assert_not_called()
 
@@ -1288,9 +1537,10 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             stop=lambda: None,
         )
         controller._bridge_stopped_by_user = True
-        with mock.patch.object(controller, "startBridge"):
+        with mock.patch.object(controller, "_start_bridge_internal"):
             controller.runAutomaticMaintenance(False)
-        self.assertFalse(controller._bridge_stopped_by_user)
+        # 2026-12-15: a manual stop is durable until an explicit Start click.
+        self.assertTrue(controller._bridge_stopped_by_user)
 
     def test_idle_monitor_is_owned_by_settings_while_service_is_stopped(self):
         controller = self._controller(connected=False)
@@ -1311,6 +1561,14 @@ class AutomaticMaintenanceTests(unittest.TestCase):
         fake_monitor.stop.assert_called_once_with()
         self.assertIsNone(controller._idle_remote_monitor)
 
+    def test_background_shutdown_stops_idle_remote_monitor(self):
+        controller = self._controller(connected=False)
+        fake_monitor = mock.MagicMock()
+        controller._idle_remote_monitor = fake_monitor
+        controller.shutdownBackgroundTasks()
+        fake_monitor.stop.assert_called_once_with()
+        self.assertIsNone(controller._idle_remote_monitor)
+
     def test_long_offline_auto_restores_stopped_service_without_remote_event(self):
         controller = self._controller(connected=False)
         controller._set_bridge_running(False)
@@ -1323,7 +1581,7 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             snapshot=lambda: {A: {"connected": False}},
             stop=lambda: None,
         )
-        with mock.patch.object(controller, "startBridge") as start:
+        with mock.patch.object(controller, "_start_bridge_internal") as start:
             controller.runAutomaticMaintenance(False)
         start.assert_called_once_with()
         self.assertGreater(controller._auto_restore_last_at, 0.0)
@@ -1340,7 +1598,7 @@ class AutomaticMaintenanceTests(unittest.TestCase):
             snapshot=lambda: {A: {"connected": False}},
             stop=lambda: None,
         )
-        with mock.patch.object(controller, "startBridge") as start:
+        with mock.patch.object(controller, "_start_bridge_internal") as start:
             controller.runAutomaticMaintenance(False)
         start.assert_not_called()
 
@@ -1908,6 +2166,51 @@ class AutomaticMaintenanceTests(unittest.TestCase):
         controller.setRemoteUserName(A, "小明的方案")
         self.assertEqual(controller.activeRemoteUserName, "小明的方案")
 
+    def test_voice_keys_switch_with_the_active_user(self):
+        controller = self._controller()
+        devices = [{"key": key, "profile": selection.CHROMECAST_PROFILE}
+                   for key in (A, B)]
+        settings = config.load_config(config.config_path(config.config_root()))
+        settings[selection.KEY] = {"schema": 1, "active": A, "devices": devices}
+        config.save_config(config.config_path(config.config_root()), settings)
+        config.save_voice_key_records(
+            config.config_path(config.config_root()), A,
+            [{"id": 1, "name": "甲遥控的语音键"}])
+        config.save_voice_key_records(
+            config.config_path(config.config_root()), B,
+            [{"id": 1, "name": "乙遥控的语音键"}])
+        settings = config.load_config(config.config_path(config.config_root()))
+        settings["voice_key_configs"] = config.voice_key_configs_for(settings, A)
+        config.save_config(config.config_path(config.config_root()), settings)
+        controller._config = config.load_config(config.config_path(config.config_root()))
+        controller._on_remote_devices_ready((devices, ""))
+        controller._refresh_bridge_status = lambda: False
+        self.assertEqual(
+            config.voice_key_configs(controller._config)[0]["name"], "甲遥控的语音键")
+        controller.useRemoteDevice(B)
+        self.assertEqual(controller.activeRemoteKey, B)
+        self.assertEqual(
+            config.voice_key_configs(controller._config)[0]["name"], "乙遥控的语音键")
+
+    def test_offline_saved_user_stays_visible_and_sorts_last(self):
+        controller = self._controller()
+        settings = config.load_config(config.config_path(config.config_root()))
+        settings[selection.KEY]["devices"] = [
+            {"key": B, "profile": selection.CHROMECAST_PROFILE},
+            {"key": A, "profile": selection.CHROMECAST_PROFILE},
+        ]
+        config.save_config(config.config_path(config.config_root()), settings)
+        controller._config = settings
+        controller._on_remote_devices_ready((
+            [{"key": A, "profile": selection.CHROMECAST_PROFILE}], ""))
+        rows = controller.remoteUserProfiles
+        self.assertEqual([row["key"] for row in rows], [A, B])
+        self.assertTrue(rows[0]["connected"])
+        self.assertTrue(rows[0]["canUse"])
+        self.assertFalse(rows[1]["connected"])
+        self.assertFalse(rows[1]["canUse"])
+        self.assertIn("本次未找到", rows[1]["label"])
+
     def test_recapture_saves_current_settings_to_the_target_user(self):
         controller = self._controller()
         controller._config["gain_db"] = 3
@@ -2054,8 +2357,46 @@ class AutomaticMaintenanceTests(unittest.TestCase):
                 controller.runAutomaticMaintenance(True)
         repair.assert_not_called()
 
-    def test_noop_repair_with_missing_battery_restarts_the_bridge(self):
+    def test_unverified_after_unpair_still_restarts_the_bridge(self):
+        # unverified 属于 STAGES_AFTER_UNPAIR：旧配对已移除，即使枚举超时
+        # 也必须先重启服务，不能让用户卡在「已移除但未重加」。
         controller = self._controller()
+        controller._automatic_restart_allowed = lambda now: True
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot:
+            controller._on_remote_repair_ready((
+                A, True,
+                {"ok": False, "stage": "unverified",
+                 "detail": "配对已完成，等待服务确认。"},
+                False,
+            ))
+        single_shot.assert_called_once()
+        self.assertEqual(controller.bluetoothStateText, "配对已完成，等待服务确认")
+
+    def test_online_noop_repair_with_missing_battery_restarts_the_bridge(self):
+        # 遥控仍在线、配对未变化但电量缺失时，也要重建 GATT/电量订阅。
+        controller = self._controller()
+        controller._remote_battery_level = None
+        controller._automatic_restart_allowed = lambda now: True
+        with mock.patch(
+            "motedeck.qt_settings_controller.QTimer.singleShot"
+        ) as single_shot:
+            controller._on_remote_repair_ready((
+                A, True,
+                {"ok": False, "stage": "unavailable",
+                 "detail": "设备暂不可访问。"},
+                False,
+            ))
+        single_shot.assert_called_once()
+        self.assertIn("电量未上报，服务已重新启动",
+                      controller.remoteSelectionMessage)
+        self.assertGreater(controller._auto_restart_attempts, 0)
+
+    def test_no_advertisement_offline_never_restarts_or_follows_up(self):
+        # 2026-12-15: no remote at home + no broadcast is the normal idle
+        # state. It must not restart the bridge or open a 300s follow-up.
+        controller = self._controller(connected=False)
         controller._remote_battery_level = None
         controller._automatic_restart_allowed = lambda now: True
         with mock.patch(
@@ -2065,11 +2406,12 @@ class AutomaticMaintenanceTests(unittest.TestCase):
                 A, True,
                 {"ok": False, "stage": "no_advertisement",
                  "detail": "未发现遥控器广播，Windows 配对保持不变。"},
-                False,
+                True,
             ))
-        single_shot.assert_called_once()
-        self.assertIn("服务已重新启动", controller.remoteSelectionMessage)
-        self.assertGreater(controller._auto_restart_attempts, 0)
+        single_shot.assert_not_called()
+        self.assertEqual(controller._repair_followup_until, 0.0)
+        self.assertEqual(controller._auto_restart_attempts, 0)
+        self.assertNotIn("服务已重新启动", controller.remoteSelectionMessage)
 
     def test_full_automatic_followup_restarts_until_battery_appears(self):
         # 修复完成后不需要再点任何按钮：监控重连、自动重启服务。

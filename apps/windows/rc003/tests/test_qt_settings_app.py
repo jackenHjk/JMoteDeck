@@ -448,7 +448,10 @@ class ButtonMappingModelTests(unittest.TestCase):
         )
         self.assertEqual(
             model.to_secondary_display_map()["power"],
-            {"double_click": "", "long_press": ""},
+            {
+                "double_click": settings_ui.SECONDARY_UNCONFIGURED_DISPLAY,
+                "long_press": settings_ui.SECONDARY_UNCONFIGURED_DISPLAY,
+            },
         )
 
     def test_load_display_map_updates_rows_without_resetting_or_losing_selection(self):
@@ -953,10 +956,12 @@ class SettingsControllerTests(unittest.TestCase):
         controller, _model = self._make_controller()
         controller._launch_bridge_on_app_start = True
         calls = []
-        controller.startBridge = lambda: calls.append(True)
+        controller._start_bridge_internal = lambda: calls.append(True)
 
         controller.startBridgeOnApplicationStart()
 
+        # Startup auto-start is not an explicit Start click: it must not
+        # clear a durable user-stop intent.
         self.assertEqual(calls, [True])
         self.assertFalse(controller.launchAtLogin)
 
@@ -4249,7 +4254,9 @@ class SettingsControllerTests(unittest.TestCase):
             controller,
             "_refresh_bridge_status",
             return_value=False,
-        ), mock.patch.object(controller, "startBridge") as start_bridge:
+        ), mock.patch.object(
+            controller, "_start_bridge_internal"
+        ) as start_bridge:
             controller.refreshBridgeState()
             controller.refreshBridgeState()
 
@@ -6537,6 +6544,34 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(controller._config, original_config)
 
     # -- saved profiles carry the voice mode ------------------------------
+
+    def test_remote_voice_level_never_opens_the_default_microphone(self):
+        # 2026-12-15: with no VB-CABLE installed, remote-voice mode must not
+        # open the system default input just to draw a level bar, or the
+        # built-in microphone becomes unavailable to meeting software.
+        controller, _ = self._make_controller()
+        controller._persist_voice_config_fields({
+            "voice_input_source": config.VOICE_INPUT_SOURCE_REMOTE,
+            "voice_local_input_device": "",
+        })
+        with mock.patch.object(
+            qt_settings_app.local_microphone_windows,
+            "list_input_devices",
+            return_value=["内置麦克风"],
+        ), mock.patch.object(
+            qt_settings_app.audio_output,
+            "is_cable_output_endpoint",
+            return_value=False,
+        ):
+            self.assertEqual(controller._microphone_level_device_name(), "")
+
+        # Mode 2 still uses the explicitly chosen local microphone.
+        controller._persist_voice_config_fields({
+            "voice_input_source": config.VOICE_INPUT_SOURCE_LOCAL,
+            "voice_local_input_device": "内置麦克风",
+        })
+        self.assertEqual(
+            controller._microphone_level_device_name(), "内置麦克风")
 
     def test_voice_profiles_rows_carry_the_automatic_mode_tag(self):
         controller, _ = self._make_controller()
@@ -10297,6 +10332,10 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             "SettingsController.importUserConfiguration(",
         ):
             self.assertIn(needle, users_qml)
+        # 切换用户的失败原因不能只写在选择设备弹窗里。
+        self.assertIn("pendingUserSwitch", users_qml)
+        self.assertIn("function onRemoteSelectionChanged()", users_qml)
+        self.assertIn("SettingsController.useRemoteDevice(modelData.key)", users_qml)
         # 系统明确未连接时不再显示「连接中」。
         self.assertIn("remoteOsLinkDisconnected", self.device_qml)
         # 连接且可用后的托盘气泡，3 秒自动消失。
@@ -13386,7 +13425,9 @@ class ButtonsPageMappingCardTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=120,
+            # 三个视口单独跑约 165 秒，全量门禁下单个探针曾贴近并越过 120 秒。
+            # 放宽到 240 秒仍保留硬上限，几何断言与覆盖范围都不变。
+            timeout=240,
         )
         self.assertEqual(
             result.returncode,

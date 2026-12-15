@@ -19,6 +19,7 @@ top-level ``address`` key (see XRBM-014 review RETRY P1 #6).
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 import shutil
@@ -89,6 +90,9 @@ RUNTIME_LEGACY_VOICE_MODE_KEY = "_legacy_voice_trigger_mode"
 RUNTIME_REMOVED_VOICE_BINDINGS_KEY = "_removed_voice_bindings"
 RUNTIME_REMOVED_WINDOWS_DICTATION_KEY = "_removed_windows_dictation"
 RUNTIME_READ_ONLY_KEY = "_configuration_read_only"
+# 语音键列表（含名称/快捷键/麦克风来源）按遥控各自保存；扁平字段只作为当前
+# 用户的运行时视图，和 remote_settings 的其它逐设备字段保持一致。
+VOICE_KEYS_BY_REMOTE = "voice_key_configs_by_remote"
 _RUNTIME_ONLY_KEYS = frozenset(
     {
         RUNTIME_LEGACY_VOICE_MODE_KEY,
@@ -551,6 +555,14 @@ def _normalize_loaded_config(stored: dict) -> Dict[str, Any]:
     _normalize_voice_input_source(config)
     _normalize_voice_key_configs(config)
     _normalize_desktop_behavior(config)
+    # 老配置文件只有一份全局语音键：首次读取时归到当前用户，之后按遥控隔离。
+    if stored:
+        stored_by_remote = config.get(VOICE_KEYS_BY_REMOTE)
+        stored_by_remote = dict(stored_by_remote) if isinstance(stored_by_remote, dict) else {}
+        active = remote_selection.active_key(config)
+        if active and active not in stored_by_remote:
+            stored_by_remote[active] = [dict(entry) for entry in config["voice_key_configs"]]
+        config[VOICE_KEYS_BY_REMOTE] = stored_by_remote
     if remote_selection.KEY in config:
         config[remote_selection.KEY] = remote_selection.normalize(config[remote_selection.KEY])
     profile = remote_selection.active_profile(config)
@@ -967,6 +979,70 @@ def voice_key_configs(config_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not entries:
         entries = [_default_voice_key_config()]
     return entries
+
+
+def remember_voice_key_configs(
+    config_data: Dict[str, Any], key: str = ""
+) -> Dict[str, Any]:
+    """Store the current flat voice key list under one remote's identity."""
+    from . import remote_selection
+
+    entity = str(key or remote_selection.active_key(config_data) or "")
+    if not entity:
+        return config_data
+    store = config_data.get(VOICE_KEYS_BY_REMOTE)
+    store = dict(store) if isinstance(store, dict) else {}
+    store[entity] = [dict(entry) for entry in voice_key_configs(config_data)]
+    updated = dict(config_data)
+    updated[VOICE_KEYS_BY_REMOTE] = store
+    return updated
+
+
+def set_voice_key_configs_for(
+    config_data: Dict[str, Any], key: str, entries: Any
+) -> Dict[str, Any]:
+    """Save a normalized voice key list for a remote without changing the active view."""
+    from . import remote_selection
+
+    entity = str(key or "")
+    if not remote_selection.valid_key(entity):
+        return config_data
+    store = config_data.get(VOICE_KEYS_BY_REMOTE)
+    store = dict(store) if isinstance(store, dict) else {}
+    store[entity] = voice_key_configs({"voice_key_configs": entries})
+    updated = dict(config_data)
+    updated[VOICE_KEYS_BY_REMOTE] = store
+    return updated
+
+
+def voice_key_configs_for(
+    config_data: Dict[str, Any], key: str
+) -> List[Dict[str, Any]]:
+    """Return a remote's saved voice keys, or fresh defaults for a new remote."""
+
+    store = config_data.get(VOICE_KEYS_BY_REMOTE)
+    if isinstance(store, dict):
+        entries = store.get(str(key or ""))
+        if isinstance(entries, list):
+            return voice_key_configs({"voice_key_configs": entries})
+    return voice_key_configs(default_config())
+
+
+def save_voice_key_records(path: Path, key: str, entries: Any) -> Dict[str, Any]:
+    """Persist one remote's voice keys without repacking other live fields."""
+    from . import remote_selection
+
+    entity = str(key or "")
+    if not remote_selection.valid_key(entity):
+        raise ValueError("invalid entity key")
+    document = _read_settings_document(path)
+    store = document.get(VOICE_KEYS_BY_REMOTE)
+    store = dict(store) if isinstance(store, dict) else {}
+    store[entity] = voice_key_configs({"voice_key_configs": entries})
+    document[VOICE_KEYS_BY_REMOTE] = store
+    _assert_no_forbidden_keys(document)
+    _save_json_atomic(path, document)
+    return load_config(path)
 
 
 def enabled_voice_key_configs(config_data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1985,6 +2061,17 @@ def switch_remote_settings(config_file: Path, bindings_file: Path, selection: di
     _normalize_voice_input_source(settings)
     _normalize_remote_recording_limit(settings)
     active = remote_selection.active_key(settings)
+    # 语音键列表不属于 remote_settings 的固定字段，但仍需随用户切换保存/恢复。
+    previous = remote_selection.active_key(old_config)
+    by_remote = old_config.get(VOICE_KEYS_BY_REMOTE)
+    by_remote = dict(by_remote) if isinstance(by_remote, dict) else {}
+    if previous:
+        by_remote[previous] = voice_key_configs(old_config)
+    if active and active in by_remote:
+        settings["voice_key_configs"] = voice_key_configs_for(settings, active)
+    else:
+        settings["voice_key_configs"] = voice_key_configs(default_config())
+    settings[VOICE_KEYS_BY_REMOTE] = by_remote
     settings = remote_settings.pack(_without_runtime_only_keys(settings), remote_settings.CONFIG_FIELDS, active)
     bindings = remote_settings.pack(_without_runtime_only_keys(bindings), remote_settings.BINDING_FIELDS, active)
     settings.pop("selected_device_profile", None)

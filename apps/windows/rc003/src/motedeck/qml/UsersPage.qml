@@ -12,6 +12,8 @@ Item {
     property var backTabTarget: null
     property var tabTarget: null
     property string feedbackText: ""
+    // 切换用户是异步的：失败原因此前只写在选择设备弹窗里，用户页看不到。
+    property bool pendingUserSwitch: false
     property string pendingUserKey: ""
     property string pendingUserLabel: ""
     property string pendingImportPath: ""
@@ -92,7 +94,7 @@ Item {
         nameFilters: [qsTr("JSON 配置文件 (*.json)")]
         onAccepted: {
             const result = SettingsController.exportUserConfiguration(
-                root.pendingUserKey, String(fileUrl))
+                root.pendingUserKey, String(selectedFile))
             root.feedbackText = result.message
         }
     }
@@ -104,7 +106,7 @@ Item {
         fileMode: FileDialog.OpenFile
         nameFilters: [qsTr("JSON 配置文件 (*.json)")]
         onAccepted: {
-            root.pendingImportPath = String(fileUrl)
+            root.pendingImportPath = String(selectedFile)
             const probe = SettingsController.probeUserConfiguration(
                 root.pendingUserKey, root.pendingImportPath)
             if (!probe.ok) {
@@ -119,6 +121,18 @@ Item {
             }
             root.pendingSourceUser = probe.source
             userImportConfirmDialog.open()
+        }
+    }
+
+    Connections {
+        target: SettingsController
+        enabled: root.pendingUserSwitch
+        function onRemoteSelectionChanged() {
+            const message = SettingsController.remoteSelectionMessage
+            if (!message.length)
+                return
+            root.feedbackText = message
+            root.pendingUserSwitch = false
         }
     }
 
@@ -176,7 +190,7 @@ Item {
                     objectName: "autoSwitchUserRow"
                     tokens: root.tokens
                     titleText: qsTr("按当前连接的遥控切换用户")
-                    descriptionText: qsTr("连接哪只遥控就自动使用那只遥控保存的按键和语音配置")
+                    descriptionText: qsTr("当前遥控断开后，自动使用最近重新连接的遥控配置；两只都连着时保持不变")
                     showDivider: false
 
                     CompactSwitch {
@@ -209,12 +223,16 @@ Item {
                         model: SettingsController.remoteUserProfiles
 
                         InlineSettingsRow {
+                            objectName: "remoteUserRow" + index
                             property var rowModel: modelData
                             tokens: root.tokens
+                            // 未连接（本次扫描没找到）的遥控仍保留卡片，排在列表末尾并置灰。
+                            dimmed: !modelData.connected
                             titleText: modelData.name.length > 0
                                 ? modelData.name : qsTr("用户 %1").arg(index + 1)
                             descriptionText: modelData.label
                                 + (modelData.isActive ? qsTr(" · 当前使用") : "")
+                                + (modelData.connected ? "" : qsTr(" · 未连接"))
                             showDivider: index < userRepeater.count - 1
 
                             CompactTextField {
@@ -287,9 +305,12 @@ Item {
                                 objectName: "useRemoteUserButton" + index
                                 tokens: root.tokens
                                 text: modelData.isActive ? qsTr("使用中") : qsTr("使用此用户")
-                                enabled: !modelData.isActive && modelData.canUse
-                                    && !SettingsController.remoteSelectionBusy
-                                onClicked: SettingsController.useRemoteDevice(modelData.key)
+                            enabled: !modelData.isActive && modelData.canUse
+                                && !SettingsController.remoteSelectionBusy
+                            onClicked: {
+                                root.pendingUserSwitch = true
+                                SettingsController.useRemoteDevice(modelData.key)
+                            }
                             }
                         }
                     }

@@ -82,7 +82,17 @@ rpc.exports.exercise = function (scenario) {
     return true;
   }
   const candidate = bindNeutral();
-  if (scenario === "kernel_copy") {
+  if (scenario === "reject_keeps_bound_source") {
+    pendingCopyCandidate = {handle: "0x456", epoch: ++copyHandleEpoch, neutral: false,
+      announced: false, source_kind: "exclusive", source_key: selectedSourceKey, prebound: false};
+    handleControl({...pendingCopyCandidate, protocol: INTERCEPT_PROTOCOL,
+      kind: "intercept_control", action: "reject_copy_handle"});
+    ensure(pendingCopyCandidate === null && boundCopyHandle === "0x123" && interceptionReady,
+      "rejecting a stale candidate cleared the selected source");
+    const press = invoke(RIGHT);
+    ensure(press.kernelCopy === NEUTRAL && press.records.some(r => r.kind === "gatt_read"),
+      "selected source stopped intercepting after a stale reject");
+  } else if (scenario === "kernel_copy") {
     const press = invoke(RIGHT);
     const mapped = press.records.filter(r => r.kind === "gatt_read");
     ensure(press.kernelCopy === NEUTRAL, "kernel received native press before late clearing");
@@ -175,7 +185,7 @@ class CopyInterceptionRuntimeTests(unittest.TestCase):
             "kernel_copy", "other_handle", "read_direction", "other_selector",
             "wrong_length", "failed_copy", "expired_lease", "closed_handle", "unbound_hold",
             "legacy_client", "entry_failure", "counter_reset",
-            "candidate_failure",
+            "candidate_failure", "reject_keeps_bound_source",
         ):
             with self.subTest(scenario=scenario):
                 self.assertTrue(self.script.exports_sync.exercise(scenario))
