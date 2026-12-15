@@ -198,7 +198,7 @@ Vokie 原生支持外接语音设备，MoteDeck 按它的插件协议做了适�
 
 到本仓库 [Releases](https://github.com/jackenHjk/JMoteDeck/releases) 下载最新的 `MoteDeckSetup-<版本号>-unsigned.exe`；如需了解源项目说明，可访问 [源项目地址](https://hzdavy.github.io/MoteDeck/)。
 
-当前正式版为 **0.4.45**（JMoteDeck，基于源项目 v0.4.4 基线的本地递增；上游已发布 v0.4.5，本次未合并）。直接下载 [MoteDeckSetup-0.4.45-unsigned.exe](https://github.com/jackenHjk/JMoteDeck/releases/download/v0.4.45/MoteDeckSetup-0.4.45-unsigned.exe)，或到[本版发布页](https://github.com/jackenHjk/JMoteDeck/releases/tag/v0.4.45)查看版本说明与后续更新。发布页同时提供 `SHA256SUMS.txt`，下载后可用 `Get-FileHash -Algorithm SHA256` 核对文件。
+当前正式版为 **0.4.72**（JMoteDeck，基于源项目 v0.4.4 基线的本地递增；上游已发布 v0.4.5，本次未合并）。直接下载 [MoteDeckSetup-0.4.72-unsigned.exe](https://github.com/jackenHjk/JMoteDeck/releases/download/v0.4.72/MoteDeckSetup-0.4.72-unsigned.exe)，或到[本版发布页](https://github.com/jackenHjk/JMoteDeck/releases/tag/v0.4.72)查看版本说明与后续更新。发布页同时提供 `SHA256SUMS.txt`，下载后可用 `Get-FileHash -Algorithm SHA256` 核对文件。
 
 源项目最新正式版为 **0.4.5**，可从 [HZDavy/MoteDeck Releases](https://github.com/HZDavy/MoteDeck/releases) 获取；JMoteDeck 的定制改动与发布记录以本仓库为准。
 
